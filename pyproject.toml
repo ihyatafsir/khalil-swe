@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "khalil-swe"
+version = "4.4.0"
+description = "Zero-dependency, model-agnostic autonomous software engineering engine & local-repo MCP server grounded in 20+ classical Arabic formal verification principles from KhalilAlgoWorks v2.0."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["mcp", "coding-agent", "swe-bench", "ast", "verification", "rootformer", "khalil-swe", "wyrenet"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://wyresup.com/khalil-swe"
+Repository = "https://github.com/ihyatafsir/khalil-swe"
+Documentation = "https://wyresup.com/oracles"
+Model = "https://huggingface.co/enver/rootformer-omni-v25-arabic-code-27b"
+
+[project.scripts]
+khalil-swe = "khalil_swe.khalil_swe_agent:main"
+khalil-swe-mcp = "khalil_swe.mcp_server:main"
+
+[tool.setuptools]
+package-dir = { "khalil_swe" = "." }
+packages = ["khalil_swe"]

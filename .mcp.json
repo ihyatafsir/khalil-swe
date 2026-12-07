@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "khalil-swe-local": {
+      "command": "khalil-swe-mcp",
+      "args": ["--repo", "."]
+    },
+    "wyrenet-lean": {
+      "type": "http",
+      "url": "https://wyresup.com/mcp/lean"
+    }
+  }
+}
