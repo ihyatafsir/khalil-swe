@@ -24,4 +24,4 @@ Implements 20+ verified classical Arabic algorithmic principles from `enver/Khal
       Faṣl/Waṣl Module Coupling, and Local Repo Convention Mining
 """
 
-__version__ = "4.4.0"
+__version__ = "4.4.1"

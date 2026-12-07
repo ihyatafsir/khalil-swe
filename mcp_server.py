@@ -419,7 +419,12 @@ class KhalilLocalMCPServer:
             return {"ok": False, "error": "Parameter `symbol` must be a non-empty string."}, True
         exclude_file = str(args.get("exclude_file") or "").strip()
         limit = max(1, min(50, int(args.get("limit", 16) or 16)))
-        callers = self.ast_index.find_callers(symbol.strip(), exclude_file=exclude_file, limit=limit)
+        callers = self.ast_index.find_callers(
+            symbol.strip(),
+            exclude_file=exclude_file,
+            limit=limit,
+            strict_exclude=bool(exclude_file),
+        )
         return {
             "ok": True,
             "symbol": symbol.strip(),

@@ -31,7 +31,7 @@ jobs:
           if [ -d ./khalil_swe ]; then
             pip install -e ./khalil_swe
           else
-            pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.0"
+            pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.1"
           fi
 
       - name: Pre-Flight Prompt-Injection Shield on Untrusted Issue (WyreNet <5ms)

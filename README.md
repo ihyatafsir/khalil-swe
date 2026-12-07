@@ -1,4 +1,4 @@
-# KhalilSWE v4.4.0 — Zero-Dependency Autonomous SWE Engine & Local Repo MCP Server
+# KhalilSWE v4.4.1 — Zero-Dependency Autonomous SWE Engine & Local Repo MCP Server
 
 **KhalilSWE** is a pure-Python (`dependencies = []`, Python `>=3.10`), model-agnostic software engineering engine and **local-repo MCP server** grounded in 20+ machine-verified formal verification principles from `KhalilAlgoWorks v2.0`.
 
@@ -15,13 +15,13 @@ Use it two ways:
 ## 1-Command Install (Zero External Dependencies)
 
 ```bash
-pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.0"
+pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.1"
 ```
 
 Or run straight via `uvx` (zero persistent install):
 
 ```bash
-uvx --from "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.0" khalil-swe-mcp --repo .
+uvx --from "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.1" khalil-swe-mcp --repo .
 ```
 
 ---
@@ -92,12 +92,12 @@ python3 -m khalil_swe.rushd_auditor --compare baseline.json candidate.json
 
 ## Verified Benchmark Highlights
 
-- **Rootformer Omni v25.3 + KhalilSWE v4.4.0:** **`63 / 100`** on `SWE-bench Verified 100` (single 27B open-weight model, zero Docker leakage).
+- **Rootformer Omni v25.3 + KhalilSWE v4.4.1:** **`63 / 100`** on `SWE-bench Verified 100` (single 27B open-weight model, zero Docker leakage).
 - **Same `Qwen3.8-27B` Weights Head-to-Head (`SWE-bench Verified 34`):** Standard `ReAct` baseline `3/34` (`8.82%`) vs. `KhalilSWE` `17/34` (`50.0%`, exact paired McNemar `p = 0.00012`, `94.1%` PR precision via `AZ-01`/`ZH-01` abstention).
 - **Security & Guardrail Honesty:** Remote `wyresup.com/mcp` oracles are static-only (`<5ms`, zero server execution); use `khalil-swe-mcp` locally whenever you want real repo test execution + automatic rollback alongside deterministic static guardrails.
 
 ## GitHub Actions PR Bot
-See [`workflows/khalil-swe-bot.yml`](workflows/khalil-swe-bot.yml) for a drop-in workflow combining `ihyatafsir/wyrenet-mcp@v1` pre/post guardrails with `KhalilSWE v4.4.0`.
+See [`workflows/khalil-swe-bot.yml`](workflows/khalil-swe-bot.yml) for a drop-in workflow combining `ihyatafsir/wyrenet-mcp@v1` pre/post guardrails with `KhalilSWE v4.4.1`.
 
 ## License
 Apache-2.0

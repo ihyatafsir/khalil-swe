@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "khalil-swe"
-version = "4.4.0"
+version = "4.4.1"
 description = "Zero-dependency, model-agnostic autonomous software engineering engine & local-repo MCP server grounded in 20+ classical Arabic formal verification principles from KhalilAlgoWorks v2.0."
 readme = "README.md"
 license = { text = "Apache-2.0" }

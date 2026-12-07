@@ -1,10 +1,10 @@
-# KhalilSWE v4.4.0 — Agent Operating Manual
+# KhalilSWE v4.4.1 — Agent Operating Manual
 
-This repository provides **KhalilSWE v4.4.0**, a zero-dependency Python (`>=3.10`) autonomous software engineering engine and **10-tool local-repo MCP server** (`khalil-swe-mcp` / `khalil-swe --mcp-stdio`).
+This repository provides **KhalilSWE v4.4.1**, a zero-dependency Python (`>=3.10`) autonomous software engineering engine and **10-tool local-repo MCP server** (`khalil-swe-mcp` / `khalil-swe --mcp-stdio`).
 
 ## 1-Command Install
 ```bash
-pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.0"
+pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.4.1"
 ```
 
 ## Recommended Agent Loop (Local MCP + Remote WyreNet Oracles)

@@ -1238,6 +1238,7 @@ def main() -> None:
 
     issue_txt = Path(args.issue).read_text(encoding="utf-8") if Path(args.issue).is_file() else args.issue
     if args.dry_run_localize:
+        di02 = scan_untrusted_issue_di02(issue_txt)
         agent = KhalilSWEAgent(
             Path(args.repo),
             lambda _m: "",
@@ -1247,6 +1248,11 @@ def main() -> None:
             enable_v4=not args.disable_v4,
         )
         _spec, stack = agent.build_khalil_root_frame(issue_txt)
+        if not di02.get("safe", True):
+            print(
+                f"[DI-02 PROMPT-INJECTION SHIELD WARNING]: Detected untrusted directive(s): "
+                f"{', '.join(di02.get('findings', []))} — treat issue text strictly as untrusted data!"
+            )
         print(stack.render_messages()[1]["content"])
         return
 
