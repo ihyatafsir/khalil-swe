@@ -593,3 +593,255 @@ def test_v440_bugfix_qr02_arg_normalizer_and_ir04_unittest_asserts():
     assert not rep.is_vacuous and rep.assertion_count >= 2
     # Still blocks vacuous print-only script!
     assert audit_reproducer_ir04("print('looks ok')").is_vacuous
+
+
+def test_v450_qwen4_token_id_encoding_effort_mapping_and_fp8_detect(tmp_path: Path):
+    """
+    Tests KhalilSWE v4.5.0 native Qwen4-35B-A3B support on CPU:
+      1. Auto-detects Qwen4 tokenizer (`chat_template=None` / `name_or_path` containing `qwen4`).
+      2. Maps `reasoning_effort="medium"` -> `"high"` on Qwen4 (never triggers Qwen4 ValueError!) while keeping `"medium"` on Qwen3.8.
+      3. Uses `tokenize=True` + `{"prompt_token_ids": [...]}` for vLLM without calling Jinja `tokenize=False`.
+      4. Decodes `</think>` control token ID (`248069`) accurately even when `skip_special_tokens=True` stripped it from `.text`.
+      5. Detects pre-quantized FP8 checkpoints (`quantization_config`) and defaults `max_model_len=32768` for `qwen4_moe`.
+    """
+    import json
+    from types import SimpleNamespace
+    from khalil_swe.eval_swebench_vllm_gpu import (
+        _decode_qwen4_output,
+        _detect_model_loading_profile,
+        _format_chat_ids,
+        _get_think_close_token_id,
+        _is_qwen4_tokenizer,
+        _make_vllm_prompt,
+        _normalize_reasoning_effort_for_tok,
+    )
+    from khalil_swe.khalil_swe_agent import OpenAICompatClient, _normalize_reasoning_effort
+
+    class _MockQwen4Tokenizer:
+        name_or_path = "Qwen/Qwen4-35B-A3B-FP8"
+        chat_template = None
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, tok_str: str) -> int:
+            return {"<think>": 248068, "</think>": 248069}.get(tok_str, 0)
+
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True,
+                                enable_thinking=True, reasoning_effort="high", preserve_thinking=False):
+            if not tokenize:
+                raise RuntimeError("Qwen4 requires tokenize=True")
+            if reasoning_effort not in ("xhigh", "high", "low", "off"):
+                raise ValueError(f"unsupported reasoning_effort: {reasoning_effort}")
+            return {"input_ids": [248045, 10, 20, 248068]}
+
+        def decode(self, ids, skip_special_tokens=True) -> str:
+            vocab = {101: "Plan fix.", 202: '```tool\n{"tool": "finish", "args": {"summary": "ok"}}\n```', 248069: "</think>"}
+            return "".join(vocab.get(i, "") for i in ids if not (skip_special_tokens and i == 248069))
+
+    class _MockQwen38Tokenizer:
+        name_or_path = "enver/rootformer-omni-v25-arabic-code-27b"
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True,
+                                enable_thinking=False, reasoning_effort="medium"):
+            assert tokenize is False and reasoning_effort == "medium"
+            return "PROMPT_Q38"
+
+        def encode(self, txt: str):
+            return [1, 2, 3]
+
+    q4_tok = _MockQwen4Tokenizer()
+    q38_tok = _MockQwen38Tokenizer()
+    assert _is_qwen4_tokenizer(q4_tok) and not _is_qwen4_tokenizer(q38_tok)
+    assert _normalize_reasoning_effort_for_tok(q4_tok, "medium") == "high"
+    assert _normalize_reasoning_effort_for_tok(q38_tok, "medium") == "medium"
+    assert _get_think_close_token_id(q4_tok) == 248069
+
+    ids = _format_chat_ids(q4_tok, [{"role": "user", "content": "hi"}], enable_thinking=True, reasoning_effort="medium")
+    assert ids == [248045, 10, 20, 248068]
+    p_q4 = _make_vllm_prompt(q4_tok, [{"role": "user", "content": "hi"}], enable_thinking=True, reasoning_effort="medium")
+    assert p_q4 == {"prompt_token_ids": [248045, 10, 20, 248068]}
+    assert _make_vllm_prompt(q38_tok, [{"role": "user", "content": "hi"}], enable_thinking=True, reasoning_effort="medium") == "PROMPT_Q38"
+
+    # Special-token-stripped vLLM text still detects `</think>` via token_ids=[101, 248069, 202]!
+    fake_out = SimpleNamespace(token_ids=[101, 248069, 202], text='Plan fix.```tool\n{"tool": "finish", "args": {"summary": "ok"}}\n```')
+    full_reply, closed, th_ids, th_tail = _decode_qwen4_output(q4_tok, fake_out, 248069)
+    assert closed is True and th_ids == [101] and "Plan fix." in th_tail and "</think>" in full_reply
+
+    # OpenAICompatClient reasoning_effort normalization
+    assert _normalize_reasoning_effort("Qwen/Qwen4-35B-A3B-FP8", "medium") == "high"
+    assert _normalize_reasoning_effort("enver/rootformer-omni-v25-arabic-code-27b", "auto") == "medium"
+    c4 = OpenAICompatClient("http://127.0.0.1:8000", "Qwen/Qwen4-35B-A3B-FP8")
+    assert c4.reasoning_effort == "high"
+
+    # Pre-quantized FP8 + 32K detection from local config.json
+    fp8_dir = tmp_path / "qwen4_fp8_local"
+    fp8_dir.mkdir()
+    (fp8_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"], "quantization_config": {"quant_method": "fp8"}}),
+        encoding="utf-8",
+    )
+    prof = _detect_model_loading_profile(str(fp8_dir))
+    assert prof["is_prequantized"] is True and prof["is_qwen4"] is True and prof["default_max_model_len"] == 32768
+
+    bf16_dir = tmp_path / "omni_v25_3_local"
+    bf16_dir.mkdir()
+    (bf16_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"]}),
+        encoding="utf-8",
+    )
+    prof2 = _detect_model_loading_profile(str(bf16_dir))
+    assert prof2["is_prequantized"] is False and prof2["is_qwen4"] is False and prof2["default_max_model_len"] == 16384
+
+
+def test_v451_qwen4_native_xml_tool_calls_and_lenient_json():
+    """
+    Tests KhalilSWE v4.5.1 parser fixes curing the 92 Qwen4 `closed=True` PARSE_ERRORs:
+      1. Native Qwen4 XML `<function=...><parameter=...>...</parameter></function>` preserving exact indentation.
+      2. Multiple batched XML calls + integer coercion (`start_line`, `end_line`).
+      3. Trailing commas, bare ``` fences, and literal newlines inside JSON strings (`strict=False`).
+    """
+    from khalil_swe.khalil_swe_agent import parse_tool_calls
+
+    xml_reply = (
+        "<think>Need to inspect and edit.</think>\n"
+        "<tool_call>\n"
+        "<function=apply_edit>\n"
+        "<parameter=path>\n"
+        "django/db/models/query.py\n"
+        "</parameter>\n"
+        "<parameter=old_text>\n"
+        "    def count(self):\n"
+        "        return 1\n"
+        "</parameter>\n"
+        "<parameter=new_text>\n"
+        "    def count(self):\n"
+        "        return 2\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    c1 = parse_tool_calls(xml_reply)
+    assert len(c1) == 1 and c1[0][0] == "apply_edit"
+    assert c1[0][1]["path"] == "django/db/models/query.py"
+    assert c1[0][1]["old_text"] == "    def count(self):\n        return 1"
+    assert c1[0][1]["new_text"] == "    def count(self):\n        return 2"
+
+    batch_xml = (
+        "<function=read_file>\n<parameter=path>\npkg/a.py\n</parameter>\n"
+        "<parameter=start_line>\n10\n</parameter>\n<parameter=end_line>\n50\n</parameter>\n</function>\n"
+        "<function=search_repo>\n<parameter=pattern>\ndef foo\n</parameter>\n</function>"
+    )
+    c2 = parse_tool_calls(batch_xml)
+    assert c2 == [
+        ("read_file", {"path": "pkg/a.py", "start_line": 10, "end_line": 50}),
+        ("search_repo", {"pattern": "def foo"}),
+    ]
+
+    # Bare fence + trailing comma + literal newline inside string
+    messy_json = '```\n{"tool": "run_reproducer", "args": {"code": "x = 1\nassert x == 1",},}\n```'
+    c3 = parse_tool_calls(messy_json)
+    assert len(c3) == 1 and c3[0][0] == "run_reproducer" and "assert x == 1" in c3[0][1]["code"]
+
+
+def test_v452_stale_flag_reset_failing_repo_finish_guard_and_gh06_finished_cleanly(tmp_path: Path):
+    """
+    Tests KhalilSWE v4.5.2 CPU upgrades grounded in our 34 SWE-100 & 72 Harvest failure audits:
+      1. `apply_guarded_edit` resets stale `repro_now_passing` (curing `sympy-15599` false Tier-3 after broken edit).
+      2. Post-patch `run_reproducer` passing (`rc==0`) sets `repro_now_passing=True` even when pre-edit Lawlā was skipped
+         (curing `django-13406`/`15525`), and >=2 consecutive post-patch repro failures emit the QR-02/RZ-01 loop breaker.
+      3. `CandidatePatch.execution_tier` demotes `repo_tests_ran=True, repo_tests_passed=False` to Tier 1, and
+         `arbitrate_candidates_gh06` prefers `finished_cleanly=True` over truncated Turn-20 ties (`django-14500`).
+      4. `execute_turn_tools` blocks premature `finish` when `repo_tests_passed=False` (`sympy-23262`/`21596`).
+    """
+    from khalil_swe import __version__
+    from khalil_swe.polarity_arbiter import CandidatePatch, arbitrate_candidates_gh06
+
+    assert __version__ == "4.5.2"
+
+    # (A) GH-06 execution_tier & finished_cleanly preference
+    c_broken_repo_test = CandidatePatch(
+        "c_fail_repo",
+        "diff --git a/x.py b/x.py\n+x = 1\n",
+        repro_confirmed_failing_before=True,
+        repro_passed_after=True,
+        repo_tests_passed=False,
+        repo_tests_ran=True,
+        finished_cleanly=True,
+    )
+    assert c_broken_repo_test.execution_tier == 1
+
+    c_clean_t2 = CandidatePatch(
+        "c_clean",
+        "diff --git a/x.py b/x.py\n+x = 2\n",
+        repro_confirmed_failing_before=False,
+        repro_passed_after=False,
+        repo_tests_passed=True,
+        repo_tests_ran=True,
+        finished_cleanly=True,
+    )
+    c_unfin_t2 = CandidatePatch(
+        "c_unfin",
+        "diff --git a/x.py b/x.py\n+x = 3\n",
+        repro_confirmed_failing_before=False,
+        repro_passed_after=False,
+        repo_tests_passed=True,
+        repo_tests_ran=True,
+        finished_cleanly=False,
+    )
+    win = arbitrate_candidates_gh06([c_unfin_t2, c_clean_t2])
+    assert win is not None and win.candidate_id == "c_clean"
+
+    # (B) Live agent: stale `repro_now_passing` reset, post-patch repro loop breaker, and failing-repo-tests finish audit
+    repo = _init_mini_git_repo(tmp_path)
+    agent = KhalilSWEAgent(repo, lambda _m: "", mode="khalil_swe", max_turns=16, enable_v4=True)
+    _, stack = agent.build_khalil_root_frame("Fix Engine.divide zero division bug in pkg/calc.py")
+    counters = {
+        "tawaqquf_blocks": 0,
+        "js05_blocks": 0,
+        "jk03_rollbacks": 0,
+        "repo_tests_ran": False,
+        "repo_tests_passed": False,
+    }
+    stack.current_turn = 1
+    agent.execute_turn_tools([("read_file", {"path": "pkg/calc.py", "start_line": 1, "end_line": 30})], stack, counters)
+
+    # Apply first edit (without pre-edit Lawlā) -> post-patch repro passes -> repro_now_passing becomes True!
+    stack.current_turn = 2
+    agent.execute_turn_tools(
+        [("apply_edit", {"path": "pkg/calc.py", "old_text": "return a / b", "new_text": "return 0.0 if b == 0 else a / b"})],
+        stack,
+        counters,
+    )
+    assert not agent.debugger.repro_now_passing
+    stack.current_turn = 3
+    agent.execute_turn_tools(
+        [("run_reproducer", {"code": "from pkg.calc import Engine\nassert Engine().divide(4, 2) == 2.0\nassert Engine().divide(1, 0) == 0.0\n"})],
+        stack,
+        counters,
+    )
+    assert agent.debugger.repro_now_passing is True
+
+    # Apply a NEW edit -> stale `repro_now_passing` MUST reset to False immediately!
+    stack.current_turn = 4
+    agent.execute_turn_tools(
+        [("apply_edit", {"path": "pkg/calc.py", "old_text": "return 0.0 if b == 0 else a / b", "new_text": "return -1.0 if b == 0 else a / b"})],
+        stack,
+        counters,
+    )
+    assert agent.debugger.repro_now_passing is False
+
+    # Two consecutive failing post-patch reproducers -> emits QR-02 / RZ-01 REPRO LOOP GUARD!
+    stack.current_turn = 5
+    _, _, obs_r1 = agent.execute_turn_tools([("run_reproducer", {"code": "assert 1 == 2"})], stack, counters)
+    assert "REPRO LOOP GUARD" not in obs_r1
+    stack.current_turn = 6
+    _, _, obs_r2 = agent.execute_turn_tools([("run_reproducer", {"code": "assert 1 == 3"})], stack, counters)
+    assert "REPRO LOOP GUARD" in obs_r2
+
+    # Failing `run_tests` followed by `finish` -> caught by `[JK-03 / SH-03 FAILING REPO TESTS AUDIT]`!
+    stack.current_turn = 7
+    agent.execute_turn_tools([("run_tests", {"command": "python3 -c 'import sys; sys.exit(1)'"})], stack, counters)
+    assert counters["repo_tests_ran"] is True and counters["repo_tests_passed"] is False
+    stack.current_turn = 8
+    fin, names, obs_fin = agent.execute_turn_tools([("finish", {"summary": "done"})], stack, counters)
+    assert fin is False and "finish_audit" in names and "FAILING REPO TESTS AUDIT" in obs_fin

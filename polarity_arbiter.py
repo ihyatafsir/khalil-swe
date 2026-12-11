@@ -38,6 +38,7 @@ class CandidatePatch:
     repro_passed_after: bool = False
     repo_tests_passed: bool = False
     repo_tests_ran: bool = False
+    finished_cleanly: bool = True
     files_changed: int = 0
     lines_changed: int = 0
     polarity_verdicts: List[str] = field(default_factory=list)
@@ -49,16 +50,20 @@ class CandidatePatch:
     def execution_tier(self) -> int:
         """
         AZ-03 Mushāfahah + ZH-01 Counterfactual Execution Tier:
-          3: Reproducer flipped FAIL->PASS AND repo tests passed
-          2: Reproducer flipped FAIL->PASS (or repo tests passed after non-empty diff)
-          1: Non-empty syntactically valid diff without full counterfactual proof
+          3: Reproducer flipped FAIL->PASS (or post-patch verified) AND repo tests passed
+          2: Reproducer passed post-patch (with no failing repo tests) OR repo tests passed after non-empty diff
+          1: Non-empty syntactically valid diff without passing verification (or repo_tests_ran and failed)
           0: Empty diff
         """
         if not self.diff or not self.diff.strip():
             return 0
+        if self.repo_tests_ran and not self.repo_tests_passed:
+            return 1
         if self.repro_confirmed_failing_before and self.repro_passed_after and self.repo_tests_passed:
             return 3
-        if (self.repro_confirmed_failing_before and self.repro_passed_after) or (self.repo_tests_ran and self.repo_tests_passed):
+        if self.repro_passed_after and self.repo_tests_passed and self.finished_cleanly:
+            return 3
+        if self.repro_passed_after or (self.repo_tests_ran and self.repo_tests_passed):
             return 2
         return 1
 
@@ -261,6 +266,13 @@ def arbitrate_candidates_gh06(
     # IR-03 Causal Purity Preference among equal execution tiers
     min_pen = min(c.causal_penalty for c in top)
     top = [c for c in top if c.causal_penalty == min_pen]
+    if len(top) == 1:
+        return top[0]
+
+    # Prefer cleanly finished trajectories (`finished_cleanly=True`) over truncated Turn-20 rollouts
+    # whose last verification turn failed mid-flight!
+    if any(c.finished_cleanly for c in top):
+        top = [c for c in top if c.finished_cleanly]
     if len(top) == 1:
         return top[0]
 

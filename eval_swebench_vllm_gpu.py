@@ -69,24 +69,164 @@ from khalil_swe.swebench_harness import (
 )
 
 
+def _is_qwen4_tokenizer(tok: Any) -> bool:
+    """
+    Detects Qwen4 tokenizers (`encoding_qwen4.py`) which require `tokenize=True` (token-ID-level
+    control tokens like `<think>`=248068 / `</think>`=248069) and validate `reasoning_effort`
+    strictly against `("xhigh", "high", "low", "off")`.
+    """
+    cls_name = type(tok).__name__.lower()
+    name_or_path = str(getattr(tok, "name_or_path", "")).lower()
+    if "qwen4" in cls_name or "qwen4" in name_or_path:
+        return True
+    if hasattr(tok, "encoding") and hasattr(getattr(tok, "encoding", None), "render_tokens"):
+        return True
+    if getattr(tok, "chat_template", "__UNSET__") is None and hasattr(tok, "apply_chat_template"):
+        return True
+    return False
+
+
+def _normalize_reasoning_effort_for_tok(tok: Any, reasoning_effort: str = "medium") -> str:
+    eff = (reasoning_effort or "medium").strip().lower()
+    if _is_qwen4_tokenizer(tok):
+        if eff in ("medium", "auto", ""):
+            return "high"
+        if eff not in ("xhigh", "high", "low", "off"):
+            return "high"
+    return eff
+
+
+def _get_think_close_token_id(tok: Any) -> Optional[int]:
+    """Resolves exact `</think>` control token ID (e.g. `248069` on Qwen4) if present in vocab."""
+    try:
+        tid = tok.convert_tokens_to_ids("</think>")
+        if isinstance(tid, int) and tid >= 0:
+            unk = getattr(tok, "unk_token_id", None)
+            if unk is None or tid != unk:
+                return tid
+    except Exception:
+        pass
+    return None
+
+
+def _extract_id_list(encoded: Any) -> List[int]:
+    """Normalizes `apply_chat_template(..., tokenize=True)` return values (list / dict / BatchEncoding / Tensor)."""
+    if isinstance(encoded, dict) or hasattr(encoded, "keys"):
+        if "input_ids" in encoded:
+            encoded = encoded["input_ids"]
+    if hasattr(encoded, "tolist"):
+        encoded = encoded.tolist()
+    if isinstance(encoded, list) and encoded and isinstance(encoded[0], list):
+        encoded = encoded[0]
+    return [int(x) for x in encoded]
+
+
 def _format_chat(
     tok: Any,
     messages: List[Dict[str, str]],
     enable_thinking: bool = False,
     reasoning_effort: str = "medium",
 ) -> str:
+    eff = _normalize_reasoning_effort_for_tok(tok, reasoning_effort)
     kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
     if enable_thinking:
         try:
             return tok.apply_chat_template(
-                messages, enable_thinking=True, reasoning_effort=reasoning_effort, **kwargs
+                messages, enable_thinking=True, reasoning_effort=eff, **kwargs
             )
-        except TypeError:
+        except (TypeError, ValueError):
             pass
     try:
         return tok.apply_chat_template(messages, enable_thinking=enable_thinking, **kwargs)
-    except TypeError:
+    except (TypeError, ValueError):
         return tok.apply_chat_template(messages, **kwargs)
+
+
+def _format_chat_ids(
+    tok: Any,
+    messages: List[Dict[str, str]],
+    enable_thinking: bool = False,
+    reasoning_effort: str = "medium",
+    preserve_thinking: bool = False,
+) -> List[int]:
+    """
+    Token-ID-exact chat formatter required by Qwen4 (`tokenize=True`) and safe across Qwen3.8/3.5.
+    Guarantees `<think>` / `</think>` control token IDs are emitted at the protocol level!
+    """
+    eff = _normalize_reasoning_effort_for_tok(tok, reasoning_effort)
+    if _is_qwen4_tokenizer(tok):
+        eff_arg = eff if enable_thinking else "off"
+        for call_kwargs in (
+            {
+                "tokenize": True,
+                "add_generation_prompt": True,
+                "enable_thinking": enable_thinking,
+                "reasoning_effort": eff_arg,
+                "preserve_thinking": preserve_thinking,
+            },
+            {
+                "tokenize": True,
+                "add_generation_prompt": True,
+                "reasoning_effort": eff_arg,
+                "preserve_thinking": preserve_thinking,
+            },
+            {
+                "tokenize": True,
+                "add_generation_prompt": True,
+                "enable_thinking": enable_thinking,
+            },
+            {"tokenize": True, "add_generation_prompt": True},
+        ):
+            try:
+                return _extract_id_list(tok.apply_chat_template(messages, **call_kwargs))
+            except (TypeError, ValueError):
+                continue
+    return list(tok.encode(_format_chat(tok, messages, enable_thinking=enable_thinking, reasoning_effort=eff)))
+
+
+def _prompt_token_len(
+    tok: Any,
+    messages: List[Dict[str, str]],
+    enable_thinking: bool = False,
+    reasoning_effort: str = "medium",
+) -> int:
+    return len(_format_chat_ids(tok, messages, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort))
+
+
+def _make_vllm_prompt(
+    tok: Any,
+    messages: List[Dict[str, str]],
+    enable_thinking: bool = False,
+    reasoning_effort: str = "medium",
+) -> Any:
+    if _is_qwen4_tokenizer(tok):
+        return {"prompt_token_ids": _format_chat_ids(tok, messages, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort)}
+    return _format_chat(tok, messages, enable_thinking=enable_thinking, reasoning_effort=reasoning_effort)
+
+
+def _decode_qwen4_output(tok: Any, output_obj: Any, think_close_id: Optional[int]) -> Tuple[str, bool, List[int], str]:
+    """
+    Decodes a vLLM CompletionOutput on Qwen4 at the token-ID level so `</think>` (token 248069) is
+    NEVER lost even when vLLM strips special tokens (`skip_special_tokens=True`)!
+    Returns `(full_reply_text, closed_naturally, thought_token_ids, clean_thought_tail)`.
+    """
+    out_ids = list(getattr(output_obj, "token_ids", []) or [])
+    raw_txt = str(getattr(output_obj, "text", "") or "")
+    if think_close_id is not None and think_close_id in out_ids:
+        pos = out_ids.index(think_close_id)
+        thought_ids = out_ids[:pos]
+        post_ids = out_ids[pos + 1 :]
+        thought_txt = tok.decode(thought_ids, skip_special_tokens=True).strip()
+        post_txt = tok.decode(post_ids, skip_special_tokens=True).strip()
+        full_reply = f"<think>\n{thought_txt[-500:]}\n</think>\n{post_txt}" if thought_txt else post_txt
+        return full_reply, True, thought_ids, thought_txt[-500:]
+    if "</think>" in raw_txt:
+        th_part, post_part = raw_txt.rsplit("</think>", 1)
+        th_clean = th_part.replace("<think>", "").strip()
+        full_reply = f"<think>\n{th_clean[-500:]}\n</think>\n{post_part.strip()}" if th_clean else post_part.strip()
+        return full_reply, True, out_ids, th_clean[-500:]
+    th_clean = raw_txt.replace("<think>", "").strip()
+    return raw_txt, False, out_ids, th_clean[-500:]
 
 
 def _batched_generate(
@@ -99,12 +239,20 @@ def _batched_generate(
     max_reply_tokens: int,
     temperature: float,
     seed: int = 2026,
+    reasoning_effort: str = "medium",
 ) -> Tuple[List[str], List[bool]]:
-    """Returns `(replies, closed_naturally_flags)` across the active batch."""
+    """
+    Returns `(replies, closed_naturally_flags)` across the active batch.
+    Supports BOTH Qwen3.8/3.5 string prompts AND Qwen4 token-ID (`TokensPrompt`) control-token encoding!
+    """
     from vllm import SamplingParams
 
+    is_q4 = _is_qwen4_tokenizer(tok)
+    eff = _normalize_reasoning_effort_for_tok(tok, reasoning_effort)
+    think_close_id = _get_think_close_token_id(tok) if is_q4 else None
+
     if not use_qata and not native_nwp:
-        prompts = [_format_chat(tok, m, enable_thinking=False) for m in batch_messages]
+        prompts = [_make_vllm_prompt(tok, m, enable_thinking=False, reasoning_effort=eff) for m in batch_messages]
         sp = SamplingParams(
             temperature=temperature,
             top_p=0.95 if temperature > 0 else 1.0,
@@ -116,8 +264,13 @@ def _batched_generate(
         return [o.outputs[0].text for o in outs], [True] * len(outs)
 
     if native_nwp:
-        prompts = [_format_chat(tok, m, enable_thinking=True, reasoning_effort="medium") for m in batch_messages]
-        t_use = temperature if temperature > 0 else 0.2
+        t_use = temperature if temperature > 0 else (0.6 if is_q4 else 0.2)
+        if is_q4:
+            p_ids_list = [_format_chat_ids(tok, m, enable_thinking=True, reasoning_effort=eff) for m in batch_messages]
+            prompts = [{"prompt_token_ids": ids} for ids in p_ids_list]
+        else:
+            p_ids_list = []
+            prompts = [_format_chat(tok, m, enable_thinking=True, reasoning_effort=eff) for m in batch_messages]
         sp = SamplingParams(
             temperature=t_use,
             top_p=0.95,
@@ -129,56 +282,91 @@ def _batched_generate(
         replies: List[str] = []
         closed_flags: List[bool] = []
         rescue_indices: List[int] = []
-        rescue_prompts: List[str] = []
+        rescue_prompts: List[Any] = []
+        rescue_thoughts: List[str] = []
         for i, o in enumerate(outs):
-            txt = o.outputs[0].text
-            closed = "</think>" in txt
-            closed_flags.append(closed)
-            if closed and bool(parse_tool_calls(txt)):
-                replies.append(txt)
+            if is_q4:
+                full_r, closed, th_ids, th_tail = _decode_qwen4_output(tok, o.outputs[0], think_close_id)
+                closed_flags.append(closed)
+                if closed and bool(parse_tool_calls(full_r)):
+                    replies.append(full_r)
+                else:
+                    replies.append("")
+                    trimmed_th = th_ids[-1400:]
+                    close_seq = [think_close_id] if think_close_id is not None else tok.encode("\n</think>\n", add_special_tokens=False)
+                    rescue_prompts.append({"prompt_token_ids": p_ids_list[i] + trimmed_th + close_seq})
+                    rescue_indices.append(i)
+                    rescue_thoughts.append(th_tail)
             else:
-                replies.append("")
-                clean_t = txt.rsplit("</think>", 1)[0].strip()[-1400:]
-                rescue_prompts.append(prompts[i] + clean_t + "\n</think>\n")
-                rescue_indices.append(i)
+                txt = o.outputs[0].text
+                closed = "</think>" in txt
+                closed_flags.append(closed)
+                if closed and bool(parse_tool_calls(txt)):
+                    replies.append(txt)
+                else:
+                    replies.append("")
+                    clean_t = txt.rsplit("</think>", 1)[0].strip()[-1400:]
+                    rescue_prompts.append(prompts[i] + clean_t + "\n</think>\n")
+                    rescue_indices.append(i)
+                    rescue_thoughts.append(clean_t[-500:])
         if rescue_prompts:
             sp_r = SamplingParams(temperature=0.0, max_tokens=max_reply_tokens, seed=seed)
             outs_r = llm.generate(rescue_prompts, sp_r, use_tqdm=False)
-            for idx, o_r in zip(rescue_indices, outs_r):
-                replies[idx] = o_r.outputs[0].text
+            for idx, th_tail, o_r in zip(rescue_indices, rescue_thoughts, outs_r):
+                act_txt = o_r.outputs[0].text
+                replies[idx] = f"<think>\n{th_tail}\n</think>\n{act_txt}" if (is_q4 and th_tail) else act_txt
         return replies, closed_flags
 
-    # Two-Phase Qaṭʿ al-Waswasa at `reasoning_effort="medium"`
-    p1_prompts = [_format_chat(tok, m, enable_thinking=True, reasoning_effort="medium") for m in batch_messages]
-    t1 = max(0.3, temperature) if temperature > 0 else 0.3
-    sp1 = SamplingParams(
-        temperature=t1,
-        top_p=0.95,
-        top_k=20,
-        max_tokens=qata_think_budget,
-        stop=["</think>"],
-        include_stop_str_in_output=True,
-        seed=seed,
-    )
+    # Two-Phase Qaṭʿ al-Waswasa (`reasoning_effort` auto-mapped: `medium` on Qwen3.8, `high` on Qwen4)
+    if is_q4:
+        p1_ids_list = [_format_chat_ids(tok, m, enable_thinking=True, reasoning_effort=eff) for m in batch_messages]
+        p1_prompts: List[Any] = [{"prompt_token_ids": ids} for ids in p1_ids_list]
+    else:
+        p1_ids_list = []
+        p1_prompts = [_format_chat(tok, m, enable_thinking=True, reasoning_effort=eff) for m in batch_messages]
+    t1 = max(0.3, temperature) if temperature > 0 else (0.6 if is_q4 else 0.3)
+    sp1_kwargs: Dict[str, Any] = {
+        "temperature": t1,
+        "top_p": 0.95,
+        "top_k": 20,
+        "max_tokens": qata_think_budget,
+        "stop": ["</think>"],
+        "include_stop_str_in_output": True,
+        "seed": seed,
+    }
+    if think_close_id is not None:
+        sp1_kwargs["stop_token_ids"] = [think_close_id]
+    sp1 = SamplingParams(**sp1_kwargs)
     outs1 = llm.generate(p1_prompts, sp1, use_tqdm=False)
 
     final_replies: List[str] = [""] * len(batch_messages)
     closed_flags = [False] * len(batch_messages)
     p2_indices: List[int] = []
-    p2_prompts: List[str] = []
+    p2_prompts: List[Any] = []
     p2_thoughts: List[str] = []
 
     for i, o1 in enumerate(outs1):
-        txt1 = o1.outputs[0].text
-        closed = "</think>" in txt1
-        closed_flags[i] = closed
-        if closed and bool(parse_tool_calls(txt1)):
-            final_replies[i] = txt1
-            continue
-        clean_thought = txt1.rsplit("</think>", 1)[0].strip()
-        p2_prompts.append(p1_prompts[i] + clean_thought + "\n</think>\n")
-        p2_indices.append(i)
-        p2_thoughts.append(clean_thought[-500:])
+        if is_q4:
+            full_r, closed, th_ids, th_tail = _decode_qwen4_output(tok, o1.outputs[0], think_close_id)
+            closed_flags[i] = closed
+            if closed and bool(parse_tool_calls(full_r)):
+                final_replies[i] = full_r
+                continue
+            close_seq = [think_close_id] if think_close_id is not None else tok.encode("\n</think>\n", add_special_tokens=False)
+            p2_prompts.append({"prompt_token_ids": p1_ids_list[i] + th_ids + close_seq})
+            p2_indices.append(i)
+            p2_thoughts.append(th_tail)
+        else:
+            txt1 = o1.outputs[0].text
+            closed = "</think>" in txt1
+            closed_flags[i] = closed
+            if closed and bool(parse_tool_calls(txt1)):
+                final_replies[i] = txt1
+                continue
+            clean_thought = txt1.rsplit("</think>", 1)[0].strip()
+            p2_prompts.append(p1_prompts[i] + clean_thought + "\n</think>\n")
+            p2_indices.append(i)
+            p2_thoughts.append(clean_thought[-500:])
 
     if p2_prompts:
         sp2 = SamplingParams(
@@ -195,11 +383,52 @@ def _batched_generate(
     return final_replies, closed_flags
 
 
-def load_swe_vllm_engine(model_path: str) -> Tuple[Any, Any]:
+def _detect_model_loading_profile(model_path: str) -> Dict[str, Any]:
+    """
+    Inspects local `config.json` or HF `AutoConfig` (authoritative ground truth when present;
+    falls back to basename/repo-ID heuristic only if config is unreachable) to detect:
+      - `is_prequantized`: model already carries `quantization_config` (e.g. `Qwen/Qwen4-35B-A3B-FP8`)
+      - `is_qwen4`: `qwen4` / `qwen4_moe` architecture (defaults `max_model_len=32768`)
+    """
+    cfg_dict: Dict[str, Any] = {}
+    local_cfg = Path(model_path) / "config.json"
+    if local_cfg.is_file():
+        try:
+            cfg_dict = json.loads(local_cfg.read_text(encoding="utf-8"))
+        except Exception:
+            cfg_dict = {}
+    else:
+        try:
+            from transformers import AutoConfig
+
+            cfg_obj = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+            cfg_dict = cfg_obj.to_dict() if hasattr(cfg_obj, "to_dict") else {}
+        except Exception:
+            cfg_dict = {}
+    if cfg_dict:
+        is_prequant = bool(cfg_dict.get("quantization_config"))
+        mtype = str(cfg_dict.get("model_type", "")).lower()
+        archs = " ".join(str(a).lower() for a in (cfg_dict.get("architectures") or []))
+        is_qwen4 = ("qwen4" in mtype) or ("qwen4" in archs)
+    else:
+        base_low = Path(model_path).name.lower() if model_path else ""
+        is_prequant = any(tag in base_low for tag in ("-fp8", "_fp8", "awq", "gptq", "nvfp4"))
+        is_qwen4 = "qwen4" in base_low
+    return {
+        "is_prequantized": is_prequant,
+        "is_qwen4": is_qwen4,
+        "default_max_model_len": 32768 if is_qwen4 else 16384,
+    }
+
+
+def load_swe_vllm_engine(model_path: str, max_model_len: int = 0) -> Tuple[Any, Any]:
     from transformers import AutoTokenizer
     from vllm import LLM
 
     tok = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    prof = _detect_model_loading_profile(model_path)
+    eff_max_len = int(max_model_len) if max_model_len and max_model_len > 0 else int(prof["default_max_model_len"])
+
     extra_vllm: Dict[str, Any] = {}
     try:
         if torch.cuda.get_device_capability(0)[0] >= 9:
@@ -210,19 +439,19 @@ def load_swe_vllm_engine(model_path: str) -> Tuple[Any, Any]:
         pass
 
     cc_major, cc_minor = torch.cuda.get_device_capability(0)
-    use_fp8 = (cc_major > 8) or (cc_major == 8 and cc_minor >= 9)
+    use_online_fp8 = ((cc_major > 8) or (cc_major == 8 and cc_minor >= 9)) and not prof["is_prequantized"]
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
     llm_kwargs: Dict[str, Any] = {
         "model": model_path,
         "dtype": "bfloat16",
         "language_model_only": True,
-        "max_model_len": 16384,
+        "max_model_len": eff_max_len,
         "max_num_seqs": 64 if vram_gb >= 64.0 else 32,
         "gpu_memory_utilization": 0.90,
         "trust_remote_code": True,
         **extra_vllm,
     }
-    if use_fp8:
+    if use_online_fp8:
         llm_kwargs["quantization"] = "fp8"
     llm = LLM(**llm_kwargs)
     return llm, tok
@@ -241,6 +470,9 @@ def _run_candidate_pass(
     seed: int,
     cache_dir: Path,
     python_exe: str,
+    max_model_len: int = 16384,
+    max_reply_tokens: int = 1536,
+    reasoning_effort: str = "medium",
 ) -> List[Dict[str, Any]]:
     tmp_root = Path(tempfile.mkdtemp(prefix="khalil_swe_cand_"))
     sessions: List[Dict[str, Any]] = []
@@ -296,8 +528,8 @@ def _run_candidate_pass(
             sessions = list(ex_init.map(_init_session, instances))
         print(f"  [Turn-0 Prep] Checked out + localized {len(sessions)} repos in parallel ({time.time()-t0:.1f}s)", flush=True)
 
-        max_reply_tok = 1536
-        prompt_tok_cap = 16384 - (qata_think_budget if (use_qata or native_nwp) else 0) - max_reply_tok - 512
+        max_reply_tok = int(max_reply_tokens)
+        prompt_tok_cap = int(max_model_len) - (qata_think_budget if (use_qata or native_nwp) else 0) - max_reply_tok - 512
 
         for turn in range(1, max_turns + 1):
             active = [s for s in sessions if not s["done"]]
@@ -310,8 +542,8 @@ def _run_candidate_pass(
                     s["stack"].active_patch_files = s["agent"].debugger.active_modified_files()
                     s["agent"]._refresh_v4_frame(s["stack"], s["counters"])
                     msgs_i = s["stack"].render_messages()
-                    # v4.4.0 16K context-length safety guard for max_turns=20 (never crash vLLM!)
-                    while len(tok.encode(_format_chat(tok, msgs_i, enable_thinking=use_qata or native_nwp))) > prompt_tok_cap:
+                    # v4.5.0 dynamic context-length safety guard (16K on Qwen3.8, 32K on Qwen4 — never crashes vLLM!)
+                    while _prompt_token_len(tok, msgs_i, enable_thinking=use_qata or native_nwp, reasoning_effort=reasoning_effort) > prompt_tok_cap:
                         if s["stack"].max_verbatim_recent_turns > 2:
                             s["stack"].max_verbatim_recent_turns -= 1
                         elif len(s["stack"].witnessed_snippets) > 2:
@@ -324,7 +556,7 @@ def _run_candidate_pass(
                     batch_msgs.append(msgs_i)
                 else:
                     msgs_i = list(s["plain_msgs"])
-                    while len(msgs_i) > 4 and len(tok.encode(_format_chat(tok, msgs_i, enable_thinking=use_qata or native_nwp))) > prompt_tok_cap:
+                    while len(msgs_i) > 4 and _prompt_token_len(tok, msgs_i, enable_thinking=use_qata or native_nwp, reasoning_effort=reasoning_effort) > prompt_tok_cap:
                         del msgs_i[2:4]
                     batch_msgs.append(msgs_i)
 
@@ -338,6 +570,7 @@ def _run_candidate_pass(
                 max_reply_tokens=max_reply_tok,
                 temperature=temperature,
                 seed=seed + turn,
+                reasoning_effort=reasoning_effort,
             )
 
             def _exec_one_turn(item: Tuple[Dict[str, Any], List[Dict[str, str]], str, bool]) -> int:
@@ -470,6 +703,9 @@ def run_batched_swebench_eval(
     harvest_all_candidates: bool = False,
     save_pass1_json: Optional[Path] = None,
     adaptive_k_policy: str = "tier_lt_3",
+    max_model_len: int = 0,
+    max_reply_tokens: int = 1536,
+    reasoning_effort: str = "medium",
 ) -> Dict[str, Any]:
     from vllm import SamplingParams
 
@@ -483,9 +719,12 @@ def run_batched_swebench_eval(
         flush=True,
     )
 
+    prof = _detect_model_loading_profile(model_path)
+    eff_max_len = int(max_model_len) if max_model_len and max_model_len > 0 else int(prof["default_max_model_len"])
+
     owns_llm = llm is None
     if owns_llm:
-        llm, tok = load_swe_vllm_engine(model_path)
+        llm, tok = load_swe_vllm_engine(model_path, max_model_len=eff_max_len)
 
     try:
         cand_passes: List[List[Dict[str, Any]]] = []
@@ -514,6 +753,7 @@ def run_batched_swebench_eval(
                         r["repro_passed_after"],
                         r["repo_tests_passed"],
                         r["repo_tests_ran"],
+                        finished_cleanly=bool(r.get("finished_cleanly", True)),
                     ).execution_tier
                     if adaptive_k_policy == "uncertain":
                         need_k2 = (t_i < 2) or (not r.get("finished_cleanly", False))
@@ -545,6 +785,9 @@ def run_batched_swebench_eval(
                 seed=2026 + 100 * k_idx,
                 cache_dir=cache_dir,
                 python_exe=python_exe,
+                max_model_len=eff_max_len,
+                max_reply_tokens=max_reply_tokens,
+                reasoning_effort=reasoning_effort,
             )
             if k_idx == 0:
                 cand_passes.append(sub_res)
@@ -560,7 +803,7 @@ def run_batched_swebench_eval(
             chosen_rows = cand_passes[0]
         else:
             def _zh02_judge(prompt_txt: str) -> str:
-                chat_p = _format_chat(
+                chat_p = _make_vllm_prompt(
                     tok,
                     [
                         {"role": "system", "content": "You are a strict 3-way ZH-02 software patch auditor."},
@@ -574,7 +817,7 @@ def run_batched_swebench_eval(
             def _make_rz02_probe_fn(inst_obj: Dict[str, Any]):
                 def _probe(pa: CandidatePatch, pb: CandidatePatch) -> Optional[str]:
                     p_txt = build_rz02_differential_probe_prompt(inst_obj["problem_statement"], pa, pb)
-                    chat_p = _format_chat(
+                    chat_p = _make_vllm_prompt(
                         tok,
                         [
                             {"role": "system", "content": "You are an expert Python test engineer writing a discriminating differential test script."},
@@ -615,6 +858,7 @@ def run_batched_swebench_eval(
                             repro_passed_after=r["repro_passed_after"],
                             repo_tests_passed=r["repo_tests_passed"],
                             repo_tests_ran=r["repo_tests_ran"],
+                            finished_cleanly=bool(r.get("finished_cleanly", True)),
                         )
                     )
                 win = arbitrate_candidates_gh06(

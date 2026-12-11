@@ -85,11 +85,12 @@ class ZajjajiCounterfactualDebugger:
         # JS-05 state: tracks files & exact edited line spans modified since last test execution
         self.unverified_edits_by_file: Dict[str, int] = {}
         self.unverified_spans_by_file: Dict[str, List[Tuple[int, int]]] = {}
-        # ZH-01 state: tracks reproducer script / failing repo test + baseline failing state
+        #ZH-01 state: tracks reproducer script / failing repo test + baseline failing state
         self.repro_script_path: Optional[Path] = None
         self.repro_confirmed_failing: bool = False
         self.repro_now_passing: bool = False
         self.repro_attempts: int = 0
+        self.consecutive_repro_failures: int = 0
         self.failing_baseline_commands: List[str] = []
         # JK-03 monotonic baseline: test commands that have previously passed
         self.locked_passing_commands: List[str] = []
@@ -245,19 +246,32 @@ class ZajjajiCounterfactualDebugger:
 
         if rc != 0 and not is_setup_crash and not self.repro_confirmed_failing and not self.active_modified_files():
             self.repro_confirmed_failing = True
+            self.consecutive_repro_failures = 0
             status = "LAWLA_CONFIRMED_BUG_REPRODUCED (exit!=0 on unmodified base)"
-        elif rc == 0 and self.repro_confirmed_failing and self.active_modified_files():
+        elif rc == 0 and self.active_modified_files():
             self.repro_now_passing = True
-            status = "LAW_CONFIRMED_FIX_FLIPPED_FAIL_TO_PASS (exit==0 after patch!)"
+            self.consecutive_repro_failures = 0
+            if self.repro_confirmed_failing:
+                status = "LAW_CONFIRMED_FIX_FLIPPED_FAIL_TO_PASS (exit==0 after patch!)"
+            else:
+                status = "REPRO_PASSED_POST_PATCH (exit==0 on active patch!)"
         elif rc == 0:
+            self.consecutive_repro_failures = 0
             status = "REPRO_PASSED (exit==0)"
         else:
+            self.consecutive_repro_failures += 1
             status = f"REPRO_FAILED (exit=={rc})"
             if is_setup_crash and self.is_django_repo:
                 status += (
                     " — HINT: Standalone script hit Django app/DB setup error! "
                     "Use `run_tests` with `python3 tests/runtests.py <app_label> --parallel=1` instead, "
                     "or proceed directly to `apply_edit` on the read file + `run_tests`!"
+                )
+            elif self.consecutive_repro_failures >= 2 and self.active_modified_files():
+                status += (
+                    f" — [QR-02 / RZ-01 REPRO LOOP GUARD (streak={self.consecutive_repro_failures})]: "
+                    "Stop fighting standalone reproducer imports/assertions! Verify your patch with `run_tests` "
+                    "on the repository's real test suite, OR inspect the failing code & refine `apply_edit`."
                 )
             elif self.repro_attempts >= 2 and not self.active_modified_files():
                 status += " — Proceed to `apply_edit` on the localized bug and verify with `run_tests`!"
@@ -273,6 +287,7 @@ class ZajjajiCounterfactualDebugger:
         self.witness.record_command(norm_cmd)
         self.unverified_edits_by_file.clear()
         self.unverified_spans_by_file.clear()
+        self.consecutive_repro_failures = 0
 
         modified = bool(self.active_modified_files())
         if rc != 0 and not modified:
@@ -371,6 +386,8 @@ class ZajjajiCounterfactualDebugger:
         full.write_text(updated, encoding="utf-8")
         self.unverified_edits_by_file[rp] = self.unverified_edits_by_file.get(rp, 0) + 1
         self.unverified_spans_by_file.setdefault(rp, []).append((span_start, span_end))
+        self.consecutive_repro_failures = 0
+        self.repro_now_passing = False
 
         # Guard 3: JK-03 Goal-Monotonicity Check against previously locked passing tests
         if auto_check_locked_tests and self.locked_passing_commands:

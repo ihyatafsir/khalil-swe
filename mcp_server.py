@@ -4,11 +4,12 @@ r"""
 mcp_server.py
 =============
 Zero-dependency local MCP (Model Context Protocol, JSON-RPC 2.0 over stdio) server
-for KhalilSWE v4.4.0.
+for KhalilSWE v4.5.2.
 
 Gives ANY coding agent (Claude Code, Cursor, Codex, OpenHands, Windsurf, Cline,
-Antigravity) direct access to KhalilSWE's local repository superpowers on the
-user's machine — with zero external Python packages and zero API keys:
+Antigravity, or local Qwen4 / Rootformer workers) direct access to KhalilSWE's
+local repository superpowers on the user's machine — with zero external Python
+packages and zero API keys:
 
   1. khalil_localize_issue        — Turn-0 CPU AST localization + companion tests + DI-02 scan
   2. khalil_read_file             — Bounded read + AZ-01 Witness registration
@@ -20,6 +21,8 @@ user's machine — with zero external Python packages and zero API keys:
   8. khalil_audit_diff_and_ripple — IR-03 causal diff audit + SH-03 ripple impact + IR-02 Burhan tier
   9. khalil_audit_session_and_eval— Offline IR-04 session audit, GH-05 paired eval diff, DI-02 scan, QR-03 gate
  10. khalil_revert_file           — Clean single-file git revert & scratch reproducer cleanup
+ 11. khalil_create_file           — RZ-04 / AZ-03 AST-validated new module creation (never overwrites existing files)
+ 12. khalil_parse_tool_calls      — v4.5.1 Qwen4 XML & lenient-JSON tool-call parser + reasoning_effort normalizer
 
 Usage:
   khalil-swe --mcp-stdio --repo /path/to/repo
@@ -30,7 +33,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +44,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import __version__
 from .azhari_witness import AzhariWitnessLedger
 from .jawhari_ast_index import JawhariASTIndex
+from .khalil_swe_agent import _normalize_reasoning_effort, parse_tool_calls
 from .mubarrad_context import compress_log_aman_al_labs
 from .qarafi_governor import QarafiGovernor, build_initial_topological_plan, detect_task_mode
 from .rushd_auditor import (
@@ -207,7 +214,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "khalil_audit_session_and_eval",
         "description": (
-            "Run KhalilSWE v4.4 deterministic offline verification checks (<1ms): "
+            "Run KhalilSWE v4.5.1 deterministic offline verification checks (<1ms): "
             "mode='session' (IR-04 phantom-done / reread churn / follow-up fetch tax), "
             "mode='eval_compare' (GH-05 paired eval regression & swapped-failure parity), "
             "mode='issue_injection' (DI-02 untrusted issue prompt-injection scan), or "
@@ -249,12 +256,49 @@ TOOLS: List[Dict[str, Any]] = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     },
+    {
+        "name": "khalil_create_file",
+        "description": (
+            "Create a brand-new file inside the repository workspace (RZ-04 DeepSWE feature enabler). "
+            "Refuses to overwrite existing files (AZ-01 Tawaqquf), validates Python AST syntax before writing "
+            "(AZ-03 Mushafahah), registers intent-to-add (`git add -N`), and witnesses lines 1..N for subsequent edits."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Repository-relative path for the new file (must not already exist)."},
+                "content": {"type": "string", "description": "Complete source code/text content for the new file."},
+            },
+            "required": ["path", "content"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "khalil_parse_tool_calls",
+        "description": (
+            "KhalilSWE v4.5.1 deterministic tool-call parser & cross-model reasoning_effort normalizer (<1ms). "
+            "Extracts clean JSON tool calls from raw LLM output containing <think> blocks, native Qwen4 XML "
+            "(<function=...><parameter=...>...</parameter></function> preserving exact indentation), messy/trailing-comma "
+            "JSON fences, missing outer braces, or literal newlines inside JSON strings; optionally normalizes "
+            "reasoning_effort safely across Qwen4 (xhigh/high/low/off) vs Qwen3.8/Omni (medium)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "raw_text": {"type": "string", "description": "Raw model completion text containing XML or JSON tool call(s)."},
+                "model_name": {"type": "string", "description": "Optional model identifier (e.g. 'Qwen/Qwen4-35B-A3B-FP8') to normalize reasoning_effort."},
+                "reasoning_effort": {"type": "string", "description": "Optional requested reasoning_effort ('auto', 'medium', 'high', 'xhigh', 'low', 'off')."},
+            },
+            "required": ["raw_text"],
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
 ]
 
 PROMPTS: List[Dict[str, Any]] = [
     {
         "name": "khalil_bugfix_protocol",
-        "description": "Step-by-step KhalilSWE v4.4 zero-slop verification protocol (Localize -> Witness -> Lawla -> Guarded Edit -> Burhan Ripple).",
+        "description": "Step-by-step KhalilSWE v4.5.1 zero-slop verification protocol (Localize -> Witness -> Lawla -> Guarded Edit -> Burhan Ripple).",
         "arguments": [
             {"name": "issue", "description": "Bug description or failing test symptom", "required": True},
         ],
@@ -262,8 +306,56 @@ PROMPTS: List[Dict[str, Any]] = [
 ]
 
 
+def _as_bool(val: Any, default: bool = True) -> bool:
+    """Coerce booleans safely including stringified 'false'/'0'/'no' from XML/Qwen4 clients."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        if low in ("true", "1", "yes", "on"):
+            return True
+    return bool(val)
+
+
+def _normalize_mcp_arguments(raw_args: Any) -> Optional[Dict[str, Any]]:
+    """
+    Accepts canonical dict arguments OR lenient stringified JSON objects (common in Qwen4 / vLLM
+    / Ollama tool-calling wrappers), repairing trailing commas, literal newlines, and a single
+    omitted closing brace before rejecting non-object payloads.
+    """
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        candidates = [s]
+        no_tc = re.sub(r",(\s*[}\]])", r"\1", s)
+        if no_tc != s:
+            candidates.append(no_tc)
+        for base in list(candidates):
+            if base.startswith("{") and not base.endswith("}"):
+                candidates.append(base + "}")
+        for cand in candidates:
+            try:
+                parsed = json.loads(cand, strict=False)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    return None
+
+
 class KhalilLocalMCPServer:
-    """Stateful local-repo MCP server wrapping KhalilSWE v4.4 engines."""
+    """Stateful local-repo MCP server wrapping KhalilSWE v4.5.1 engines."""
 
     def __init__(self, repo_root: Path, python_exe: str = sys.executable or "python3", allow_test_edits: bool = False):
         self.repo_root = Path(repo_root).resolve()
@@ -294,7 +386,7 @@ class KhalilLocalMCPServer:
         if not isinstance(issue, str) or not issue.strip():
             return {"ok": False, "error": "Parameter `issue` must be a non-empty string."}, True
         top_k = max(1, min(20, int(args.get("top_k", 6) or 6)))
-        preload = bool(args.get("preload_symbols", True))
+        preload = _as_bool(args.get("preload_symbols"), True)
 
         di02 = scan_untrusted_issue_di02(issue)
         spec = compile_issue_spec(issue)
@@ -440,8 +532,8 @@ class KhalilLocalMCPServer:
         new_text = args.get("new_text")
         if not isinstance(old_text, str) or not isinstance(new_text, str):
             return {"ok": False, "error": "Parameters `old_text` and `new_text` must be strings."}, True
-        enforce_js05 = bool(args.get("enforce_js05", True))
-        auto_check = bool(args.get("auto_check_locked_tests", True))
+        enforce_js05 = _as_bool(args.get("enforce_js05"), True)
+        auto_check = _as_bool(args.get("auto_check_locked_tests"), True)
 
         tx = self.debugger.apply_guarded_edit(
             rel,
@@ -474,7 +566,7 @@ class KhalilLocalMCPServer:
                 "error": gate.reason,
             }, True
 
-        lock_on_pass = bool(args.get("lock_on_pass", True))
+        lock_on_pass = _as_bool(args.get("lock_on_pass"), True)
         timeout = max(5, min(300, int(args.get("timeout", 90) or 90)))
         max_chars = max(400, min(20000, int(args.get("max_output_chars", 3200) or 3200)))
         rc, raw_out = self.debugger.run_test_command(cmd, lock_on_pass=lock_on_pass, timeout=timeout)
@@ -608,7 +700,7 @@ class KhalilLocalMCPServer:
                 return {"ok": False, "error": err}, True
             messages.append(self.debugger.revert_file(rel))
             self.governor.invalidate_file_reads(rel)
-        if bool(args.get("cleanup_scratch", True)):
+        if _as_bool(args.get("cleanup_scratch"), True):
             self.debugger.cleanup_scratch()
             messages.append("Cleaned scratch reproducer file if present.")
         return {
@@ -616,6 +708,77 @@ class KhalilLocalMCPServer:
             "messages": messages,
             "active_modified_files": self.debugger.active_modified_files(),
         }, False
+
+    def _tool_create_file(self, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        rel, err = self._safe_rel_path(args.get("path"))
+        if err or rel is None:
+            return {"ok": False, "error": err}, True
+        content = args.get("content")
+        if not isinstance(content, str):
+            return {"ok": False, "error": "Parameter `content` must be a string."}, True
+        full = self.repo_root / rel
+        if full.exists():
+            return {
+                "ok": False,
+                "status": "TAWAQQUF_AZ01_FILE_EXISTS",
+                "error": f"File `{rel}` already exists! Use `khalil_read_file`/`khalil_read_symbol` + `khalil_guarded_edit` instead.",
+            }, True
+        if rel.endswith(".py"):
+            try:
+                ast.parse(content, filename=rel)
+            except SyntaxError as exc:
+                return {
+                    "ok": False,
+                    "status": "MUSHAFAHAH_AZ03_SYNTAX_ERROR",
+                    "error": f"Candidate new Python file `{rel}` has SyntaxError at L{exc.lineno}: {exc.msg}",
+                }, True
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", "-N", rel], cwd=str(self.repo_root), capture_output=True)
+        n_lines = max(1, len(content.splitlines()))
+        self.witness.record_read(rel, 1, n_lines)
+        self.governor.invalidate_file_reads(rel)
+        return {
+            "ok": True,
+            "created": True,
+            "path": rel,
+            "lines": n_lines,
+            "witnessed_az01": True,
+            "active_modified_files": self.debugger.active_modified_files(),
+        }, False
+
+    def _tool_parse_tool_calls(self, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        raw_text = args.get("raw_text")
+        if not isinstance(raw_text, str):
+            return {"ok": False, "error": "Parameter `raw_text` must be a string."}, True
+        had_think = "</think>" in raw_text or "<think>" in raw_text
+        post_think = raw_text.rsplit("</think>", 1)[-1] if "</think>" in raw_text else raw_text
+        if "```" in post_think:
+            fmt_hint = "fenced_json"
+        elif "<function=" in post_think:
+            fmt_hint = "qwen4_xml"
+        elif '"tool"' in post_think or '"name"' in post_think:
+            fmt_hint = "raw_json"
+        else:
+            fmt_hint = "none"
+        parsed = parse_tool_calls(raw_text)
+        calls = [{"tool": name, "args": c_args} for name, c_args in parsed]
+        out: Dict[str, Any] = {
+            "ok": True,
+            "version": __version__,
+            "count": len(calls),
+            "had_think_block": had_think,
+            "format_detected": fmt_hint if calls else "none",
+            "calls": calls,
+        }
+        if args.get("model_name") is not None or args.get("reasoning_effort") is not None:
+            mname = str(args.get("model_name") or "")
+            eff_in = str(args.get("reasoning_effort") or "auto")
+            out["model_name"] = mname
+            out["requested_reasoning_effort"] = eff_in
+            out["normalized_reasoning_effort"] = _normalize_reasoning_effort(mname, eff_in)
+            out["is_qwen4"] = "qwen4" in mname.lower()
+        return out, False
 
     def handle_request(self, req: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(req, dict):
@@ -673,7 +836,7 @@ class KhalilLocalMCPServer:
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "description": "KhalilSWE v4.4 zero-slop local verification loop",
+                        "description": f"KhalilSWE v{__version__} zero-slop local verification loop",
                         "messages": [
                             {
                                 "role": "user",
@@ -738,12 +901,10 @@ class KhalilLocalMCPServer:
 
         if method == "tools/call":
             tname = params.get("name")
-            targs = params.get("arguments")
             if not isinstance(tname, str):
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Missing string tool name"}}
+            targs = _normalize_mcp_arguments(params.get("arguments"))
             if targs is None:
-                targs = {}
-            if not isinstance(targs, dict):
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Tool arguments must be a JSON object"}}
 
             dispatch = {
@@ -757,6 +918,8 @@ class KhalilLocalMCPServer:
                 "khalil_audit_diff_and_ripple": self._tool_audit_diff_and_ripple,
                 "khalil_audit_session_and_eval": self._tool_audit_session_and_eval,
                 "khalil_revert_file": self._tool_revert_file,
+                "khalil_create_file": self._tool_create_file,
+                "khalil_parse_tool_calls": self._tool_parse_tool_calls,
             }
             handler = dispatch.get(tname)
             if handler is None:

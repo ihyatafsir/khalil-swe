@@ -113,29 +113,72 @@ AVAILABLE TOOLS:
 """
 
 
-_TOOL_FENCE_RE = re.compile(r"```(?:tool|json)\s*(.*?)\s*```", re.DOTALL)
+_TOOL_FENCE_RE = re.compile(r"```(?:tool|json)?\s*\n?(.*?)\n?```", re.DOTALL)
+_QWEN4_FUNC_RE = re.compile(r"<function=([A-Za-z_][A-Za-z0-9_]*)\s*>(.*?)</function>", re.DOTALL)
+_QWEN4_PARAM_RE = re.compile(r"<parameter=([A-Za-z_][A-Za-z0-9_]*)\s*>(.*?)</parameter>", re.DOTALL)
+_INT_ARG_KEYS = frozenset({"start_line", "end_line", "max_lines", "limit"})
 _READ_ONLY_TOOLS = frozenset({"read_file", "read_symbol", "search_repo", "ast_outline", "ast_lookup", "find_callers", "git_diff"})
+
+
+def _parse_qwen4_xml_calls(txt: str) -> List[Tuple[str, Dict[str, Any]]]:
+    """
+    Parses native Qwen4 XML tool calls (`encoding_qwen4.py`):
+      <function=apply_edit>
+      <parameter=path>
+      pkg/a.py
+      </parameter>
+      <parameter=old_text>
+          def foo():
+      </parameter>
+      </function>
+    Strips ONLY the single boundary newline emitted immediately after `<parameter=k>` and before
+    `</parameter>` so Python indentation inside `old_text` / `new_text` / `code` is preserved verbatim!
+    """
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+    for fm in _QWEN4_FUNC_RE.finditer(txt or ""):
+        fname = fm.group(1).strip()
+        body = fm.group(2)
+        args: Dict[str, Any] = {}
+        for pm in _QWEN4_PARAM_RE.finditer(body):
+            k = pm.group(1).strip()
+            v_raw = pm.group(2)
+            if v_raw.startswith("\n"):
+                v_raw = v_raw[1:]
+            if v_raw.endswith("\n"):
+                v_raw = v_raw[:-1]
+            if k in _INT_ARG_KEYS:
+                try:
+                    args[k] = int(v_raw.strip())
+                    continue
+                except ValueError:
+                    pass
+            args[k] = v_raw.strip() if k in ("path", "symbol", "pattern", "subdir", "exclude_file", "command") else v_raw
+        calls.append((fname, args))
+    return calls
 
 
 def _try_parse_json_with_brace_repair(blob: str) -> List[Tuple[str, Dict[str, Any]]]:
     """
-    Parses a JSON tool call blob; if strict `json.loads` fails solely because the model omitted ONE
-    outer closing `}` on a large `create_file`/`apply_edit` call (e.g. `"..."}` or `"..."}]` instead
-    of `"...""}}` / `"...""}}]`), safely repairs the single missing closing brace.
+    Parses a JSON tool call blob (`strict=False` so literal multiline control chars inside strings
+    succeed cleanly), repairs trailing commas, and repairs a single omitted outer closing `}`.
     """
     s = (blob or "").strip()
     if not s:
         return []
     candidates = [s]
-    if s.startswith("{") and not s.endswith("}}"):
-        candidates.append(s + "}")
-    if s.startswith("[") and s.endswith("]"):
-        repaired_arr = re.sub(r"\}\s*\]\s*$", "}}]", s)
-        if repaired_arr != s:
-            candidates.append(repaired_arr)
+    no_tc = re.sub(r",(\s*[}\]])", r"\1", s)
+    if no_tc != s:
+        candidates.append(no_tc)
+    for base in list(candidates):
+        if base.startswith("{") and not base.endswith("}}"):
+            candidates.append(base + "}")
+        if base.startswith("[") and base.endswith("]"):
+            repaired_arr = re.sub(r"\}\s*\]\s*$", "}}]", base)
+            if repaired_arr != base:
+                candidates.append(repaired_arr)
     for cand in candidates:
         try:
-            parsed = _extract_calls_from_json_obj(json.loads(cand))
+            parsed = _extract_calls_from_json_obj(json.loads(cand, strict=False))
             if parsed:
                 return parsed
         except Exception:
@@ -194,8 +237,10 @@ def _extract_calls_from_json_obj(obj: Any) -> List[Tuple[str, Dict[str, Any]]]:
 
 def parse_tool_calls(raw_text: str) -> List[Tuple[str, Dict[str, Any]]]:
     """
-    Extracts one OR multiple structured JSON tool calls (supports single JSON object,
-    JSON array `[...]`, or multiple ```tool ... ``` fences) after stripping `<think>...</think>`.
+    Extracts one OR multiple structured tool calls after stripping `<think>...</think>`:
+      1. Fenced JSON (` ```tool `, ` ```json `, or bare ` ``` ` fences) with trailing-comma, `strict=False`, and brace repair
+      2. Native Qwen4 XML tool calls (`<function=name><parameter=k>v</parameter></function>`)
+      3. Unfenced JSON objects/arrays (`{"tool": ...}` or `{"name": ...}`)
     """
     txt = raw_text or ""
     if "</think>" in txt:
@@ -206,6 +251,12 @@ def parse_tool_calls(raw_text: str) -> List[Tuple[str, Dict[str, Any]]]:
         calls.extend(_try_parse_json_with_brace_repair(m.group(1)))
     if calls:
         return calls
+
+    # Native Qwen4 `<function=...><parameter=...>...</parameter></function>` XML parser (v4.5.1)
+    if "<function=" in txt:
+        xml_calls = _parse_qwen4_xml_calls(txt)
+        if xml_calls:
+            return xml_calls
 
     if '"tool"' in txt or '"name"' in txt:
         idx = 0
@@ -236,16 +287,18 @@ def parse_tool_calls(raw_text: str) -> List[Tuple[str, Dict[str, Any]]]:
                     elif ch == close_ch:
                         depth -= 1
                         if depth == 0:
-                            try:
-                                parsed = _extract_calls_from_json_obj(json.loads(txt[idx : j + 1]))
-                                if parsed:
-                                    calls.extend(parsed)
-                                    idx = j
-                                    break
-                            except Exception:
-                                pass
+                            parsed = _try_parse_json_with_brace_repair(txt[idx : j + 1])
+                            if parsed:
+                                calls.extend(parsed)
+                                idx = j
+                                break
                             break
             idx += 1
+        if not calls:
+            # Unclosed trailing fence or single missing outer brace on unfenced JSON
+            tail_m = re.search(r"([{\[].*)", txt, re.DOTALL)
+            if tail_m:
+                calls.extend(_try_parse_json_with_brace_repair(tail_m.group(1)))
     return calls
 
 
@@ -283,10 +336,25 @@ class AgentRunResult:
     session_audit: Dict[str, Any] = field(default_factory=dict)
 
 
+def _normalize_reasoning_effort(model_name: str, effort: str = "auto") -> str:
+    """
+    Normalizes `reasoning_effort` across Qwen3.8/3.5 (`medium`) and Qwen4 (`xhigh`/`high`/`low`/`off`).
+    Qwen4's `encoding_qwen4.py` strictly raises `ValueError` on `"medium"`, so `"medium"` / `"auto"`
+    cleanly maps to `"high"` on Qwen4 models while keeping `"medium"` for Qwen3.8/Omni v25.3.
+    """
+    is_qwen4 = "qwen4" in (model_name or "").lower()
+    eff = (effort or "auto").strip().lower()
+    if eff == "auto":
+        return "high" if is_qwen4 else "medium"
+    if is_qwen4 and eff == "medium":
+        return "high"
+    return eff
+
+
 class OpenAICompatClient:
     """
     Zero-dependency model-agnostic HTTP client for vLLM / Ollama / LM Studio / OpenAI / OpenRouter
-    supporting `auto`, `fast`, `native`, and Two-Phase `qata` reasoning modes.
+    supporting `auto`, `fast`, `native`, and Two-Phase `qata` reasoning modes (Qwen3.8 + Qwen4 safe).
     """
 
     def __init__(
@@ -300,6 +368,7 @@ class OpenAICompatClient:
         use_qata: bool = False,
         reasoning_mode: str = "auto",
         qata_think_budget: int = 900,
+        reasoning_effort: str = "auto",
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -310,6 +379,7 @@ class OpenAICompatClient:
         self.reasoning_mode = "qata" if use_qata else reasoning_mode
         self.use_qata = (self.reasoning_mode == "qata")
         self.qata_think_budget = qata_think_budget
+        self.reasoning_effort = _normalize_reasoning_effort(model, reasoning_effort)
         self._supports_chat_template_kwargs = True
 
     def _endpoint(self, suffix: str) -> str:
@@ -367,7 +437,7 @@ class OpenAICompatClient:
                     "temperature": self.temperature,
                     "top_p": self.top_p,
                     "max_tokens": max(self.max_tokens, self.qata_think_budget + 768),
-                    "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "medium"},
+                    "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": self.reasoning_effort},
                 },
             )
             return data["choices"][0]["message"].get("content", "") or ""
@@ -381,7 +451,7 @@ class OpenAICompatClient:
                 "top_p": 0.95,
                 "max_tokens": self.qata_think_budget,
                 "stop": ["</think>"],
-                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "medium"},
+                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": self.reasoning_effort},
             },
         )
         ch1 = p1["choices"][0]
@@ -831,6 +901,8 @@ class KhalilSWEAgent:
                     if stack is not None:
                         stack.zh04_revision_mode = "BAL_PIVOT"
                 elif res.applied and stack is not None:
+                    counters["repo_tests_passed"] = False
+                    counters["max_post_edit_repro_assertions"] = 0
                     stack.repro_fail_streak = 0
                     stack.post_edit_fail_streak = 0
                     stack.zh04_revision_mode = "NONE"
@@ -966,19 +1038,32 @@ class KhalilSWEAgent:
                     and self.debugger.repro_now_passing
                     and int(counters.get("max_post_edit_repro_assertions", 0)) == 1
                 )
+                repo_tests_currently_failing = bool(
+                    counters.get("repo_tests_ran") and not counters.get("repo_tests_passed")
+                )
+                missing_post_edit_verify = bool(
+                    not self.debugger.repro_now_passing and not counters.get("repo_tests_passed")
+                )
                 if (
                     mod_files
                     and rem_turns >= 2
                     and counters.get("finish_tawaqquf_checked", 0) == 0
                     and (
-                        (not self.debugger.repro_now_passing and self.debugger.repro_attempts == 0)
+                        repo_tests_currently_failing
+                        or missing_post_edit_verify
                         or (self.enable_v4 and stack is not None and bool(stack.causal_audit_hint))
                         or weak_tard_only
                     )
                 ):
                     counters["finish_tawaqquf_checked"] = 1
                     executed_names.append("finish_audit")
-                    if self.enable_v4 and stack is not None and stack.causal_audit_hint:
+                    if repo_tests_currently_failing:
+                        outputs.append(
+                            "[JK-03 / SH-03 FAILING REPO TESTS AUDIT]: Hold on! Your latest `run_tests` exited non-zero "
+                            "(regression or unresolved test failure!). Inspect the failing test traceback, refine your "
+                            "`apply_edit` so `run_tests` exits `0`, and THEN call `finish`!"
+                        )
+                    elif self.enable_v4 and stack is not None and stack.causal_audit_hint:
                         outputs.append(
                             f"[IR-02 / IR-03 PRE-FINISH CAUSAL AUDIT]: Hold on! Your current diff triggered a causal-root warning:\n"
                             f"{stack.causal_audit_hint}\n"
@@ -992,10 +1077,12 @@ class KhalilSWEAgent:
                             "edge cases, and subclass/caller invariants) — once all pass, call `finish` next turn!"
                         )
                     else:
+                        rip_hint = (f"\n{stack.ripple_impact_hint}" if (stack is not None and stack.ripple_impact_hint) else "")
                         outputs.append(
-                            "[AZ-01 TAWAQQUF PRE-FINISH AUDIT | IR-02 BURHAN]: Hold on! You have NOT yet run a non-vacuous "
-                            "`run_reproducer` to obtain demonstrative execution proof (*Burhān*) for the EXACT issue scenario "
-                            "and edge cases. Run ONE short `run_reproducer` with real `assert`s — once passing, call `finish` next turn!"
+                            "[AZ-01 TAWAQQUF PRE-FINISH AUDIT | IR-02 BURHAN]: Hold on! You have NOT yet verified your "
+                            "LATEST patch with a passing `run_reproducer` or passing `run_tests` (*Burhān*)! "
+                            "Run `run_tests` on the impacted test module (or ONE non-vacuous `run_reproducer` with real "
+                            f"`assert`s) — once passing (`exit=0`), call `finish` next turn!{rip_hint}"
                         )
                     did_action = True
                     break
@@ -1208,7 +1295,7 @@ class KhalilSWEAgent:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="KhalilSWE v4.4 — Model-Agnostic Autonomous SWE Agent & Local Repo MCP Server")
+    ap = argparse.ArgumentParser(description="KhalilSWE v4.5.1 — Model-Agnostic Autonomous SWE Agent & Local Repo MCP Server")
     ap.add_argument("--repo", default=".", help="Path to local git repository (default: current directory)")
     ap.add_argument("--issue", default="", help="Issue description text or path to .txt/.md file (required unless --mcp-stdio)")
     ap.add_argument("--mcp-stdio", action="store_true", help="Run zero-dependency local repo MCP stdio server (10 tools for Claude Code / Cursor / Codex)")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""End-to-end tests for KhalilSWE v4.4.0 zero-dependency local MCP stdio server."""
+"""End-to-end tests for KhalilSWE v4.5.2 zero-dependency local MCP stdio server."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from khalil_swe import __version__ as KHALIL_VER
 from khalil_swe.mcp_server import TOOLS, KhalilLocalMCPServer
 
 
@@ -79,8 +80,9 @@ def test_mcp_jsonrpc_strict_envelope_and_discovery(tmp_path: Path) -> None:
     init = srv.handle_request({"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {}})
     tlist = srv.handle_request({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}})
     n_tools = len(tlist["result"]["tools"])
-    assert n_tools == len(TOOLS) == 10
+    assert n_tools == len(TOOLS) == 12
     assert f"({n_tools} tools" in init["result"]["instructions"]
+    assert init["result"]["serverInfo"]["version"] == KHALIL_VER == "4.5.2"
 
     # prompts & resources
     plist = srv.handle_request({"jsonrpc": "2.0", "id": 7, "method": "prompts/list", "params": {}})
@@ -224,6 +226,56 @@ def test_mcp_full_local_workflow_with_guards_and_jk03_rollback(tmp_path: Path) -
     assert r_loc_pre["isError"] is False
     assert len(r_loc_pre["structuredContent"]["preloaded_witnessed_spans"]) >= 1
 
+    # 12. KhalilSWE v4.5.1: khalil_create_file (AZ-01 no-overwrite + AZ-03 AST check + valid creation)
+    r_exists = call("khalil_create_file", {"path": "src/math_ops.py", "content": "x = 1\n"})
+    assert r_exists["isError"] is True
+    assert r_exists["structuredContent"]["status"] == "TAWAQQUF_AZ01_FILE_EXISTS"
+
+    r_bad_py = call("khalil_create_file", {"path": "src/broken.py", "content": "def broken(:\n    pass\n"})
+    assert r_bad_py["isError"] is True
+    assert r_bad_py["structuredContent"]["status"] == "MUSHAFAHAH_AZ03_SYNTAX_ERROR"
+
+    r_new = call("khalil_create_file", {"path": "src/helper.py", "content": "def double(x: int) -> int:\n    return x * 2\n"})
+    assert r_new["isError"] is False
+    assert r_new["structuredContent"]["created"] is True
+    assert r_new["structuredContent"]["witnessed_az01"] is True
+
+    # 13. KhalilSWE v4.5.1: khalil_parse_tool_calls (Qwen4 XML + messy JSON + reasoning_effort normalization)
+    qwen4_xml = (
+        "<think>Plan edit.</think>\n<tool_call>\n<function=apply_edit>\n"
+        "<parameter=path>\nsrc/math_ops.py\n</parameter>\n"
+        "<parameter=old_text>\n    return a / b\n</parameter>\n"
+        "<parameter=new_text>\n    return a / float(b)\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    r_parse = call("khalil_parse_tool_calls", {
+        "raw_text": qwen4_xml,
+        "model_name": "Qwen/Qwen4-35B-A3B-FP8",
+        "reasoning_effort": "medium",
+    })
+    assert r_parse["isError"] is False
+    sc_p = r_parse["structuredContent"]
+    assert sc_p["count"] == 1
+    assert sc_p["format_detected"] == "qwen4_xml"
+    assert sc_p["had_think_block"] is True
+    assert sc_p["calls"][0]["tool"] == "apply_edit"
+    assert sc_p["calls"][0]["args"]["old_text"] == "    return a / b"
+    assert sc_p["normalized_reasoning_effort"] == "high"
+    assert sc_p["is_qwen4"] is True
+
+    # 14. Lenient stringified-JSON MCP arguments + stringified boolean "false" coercion (Qwen4/vLLM harness safety)
+    r_str_args = srv.handle_request({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "tools/call",
+        "params": {
+            "name": "khalil_localize_issue",
+            "arguments": '{"issue": "divide_safe zero bug", "preload_symbols": "false",}',
+        },
+    })
+    assert r_str_args is not None and r_str_args["result"]["isError"] is False
+    assert r_str_args["result"]["structuredContent"]["preloaded_witnessed_spans"] == []
+
 
 def test_mcp_stdio_subprocess_roundtrip(tmp_path: Path) -> None:
     repo = _make_sample_repo(tmp_path)
@@ -248,7 +300,8 @@ def test_mcp_stdio_subprocess_roundtrip(tmp_path: Path) -> None:
     resps = [json.loads(ln) for ln in lines]
     assert resps[0]["error"]["code"] == -32700
     assert resps[1]["result"]["serverInfo"]["name"] == "khalil-swe-local"
-    assert len(resps[2]["result"]["tools"]) == 10
+    assert resps[1]["result"]["serverInfo"]["version"] == KHALIL_VER == "4.5.2"
+    assert len(resps[2]["result"]["tools"]) == 12
     assert resps[3]["result"]["structuredContent"]["mode"] == "outline"
 
     # Verify --dry-run-localize surfaces DI-02 warning banner and strips covert HTML comment symbols from spec
