@@ -219,7 +219,7 @@ def test_end_to_end_v4_bugfix_simulation(tmp_path: Path):
     seen_prompts: List[str] = []
 
     def fake_chat(msgs: List[Dict[str, str]]) -> str:
-        seen_prompts.append(msgs[1]["content"])
+        seen_prompts.append("\n".join(m["content"] for m in msgs[1:]))
         i = idx["i"]
         idx["i"] += 1
         return scripted_turns[i] if i < len(scripted_turns) else '```tool\n{"tool": "finish", "args": {"summary": "done"}}\n```'
@@ -756,7 +756,7 @@ def test_v452_stale_flag_reset_failing_repo_finish_guard_and_gh06_finished_clean
     from khalil_swe import __version__
     from khalil_swe.polarity_arbiter import CandidatePatch, arbitrate_candidates_gh06
 
-    assert __version__ == "4.5.2"
+    assert __version__ == "4.5.3"
 
     # (A) GH-06 execution_tier & finished_cleanly preference
     c_broken_repo_test = CandidatePatch(
@@ -845,3 +845,69 @@ def test_v452_stale_flag_reset_failing_repo_finish_guard_and_gh06_finished_clean
     stack.current_turn = 8
     fin, names, obs_fin = agent.execute_turn_tools([("finish", {"summary": "done"})], stack, counters)
     assert fin is False and "finish_audit" in names and "FAILING REPO TESTS AUDIT" in obs_fin
+
+
+def test_kv_cache_prefix_immutability_across_multi_turn_v4_execution(tmp_path: Path):
+    """
+    Verifies that across multi-turn v4 execution (`enable_v4=True`), as QR-05 governor phases,
+    ZH-01 repro status, modified files, turn budgets, and post-Turn-0 witnessed code spans mutate:
+      1. `messages[0..1]` stays 100% byte-identical from Turn 2 onward (and matches Turn 1's root prefix),
+         preserving >85%–95% KV-cache prefix reuse (`f_keep`) on `llama-server` and `vLLM APC`.
+      2. All completed prior turns (`messages[2..-2]`) stay byte-identical as new turns append.
+      3. Dynamic `[QR-05 PHASE]`, `MUḤĀSABA`, and newly witnessed spans always sit in `messages[-1]`
+         immediately adjacent to generation (JR-03 recency salience).
+    """
+    repo = _init_mini_git_repo(tmp_path)
+    agent = KhalilSWEAgent(repo, lambda _m: "", mode="khalil_swe", max_turns=12, enable_v4=True)
+    _, stack = agent.build_khalil_root_frame("Fix Engine.divide zero division bug in pkg/calc.py")
+    counters = {
+        "tawaqquf_blocks": 0,
+        "js05_blocks": 0,
+        "jk03_rollbacks": 0,
+        "repo_tests_ran": False,
+        "repo_tests_passed": False,
+    }
+
+    # Turn 1 render (history == [])
+    stack.current_turn = 1
+    agent._refresh_v4_frame(stack, counters)
+    m1 = stack.render_messages()
+    assert len(m1) == 2
+    root_end = m1[1]["content"].index("=== END PROTECTED ROOT FRAME ===") + len("=== END PROTECTED ROOT FRAME ===")
+    turn1_root_prefix = m1[1]["content"][:root_end]
+    assert "LIVE EXECUTION HUD" in m1[1]["content"]
+
+    # Turn 1 action: read another file -> push_turn -> Turn 2 render
+    _, _, obs1 = agent.execute_turn_tools(
+        [("read_file", {"path": "pkg/caller.py", "start_line": 1, "end_line": 20})],
+        stack,
+        counters,
+    )
+    stack.push_turn('```tool\n{"tool": "read_file", "args": {"path": "pkg/caller.py"}}\n```', obs1)
+    stack.current_turn = 2
+    agent._refresh_v4_frame(stack, counters)
+    m2 = stack.render_messages()
+    assert m2[0] == m1[0]
+    assert m2[1]["content"] == turn1_root_prefix
+    assert "pkg/caller.py" in m2[-1]["content"]
+    assert "Turn 2/12" in m2[-1]["content"]
+
+    # Turn 2 action: apply_edit -> changes QR-05 phase, active_patch_files, post_edit snippet -> Turn 3 render
+    _, _, obs2 = agent.execute_turn_tools(
+        [("apply_edit", {"path": "pkg/calc.py", "old_text": "return a / b", "new_text": "return 0.0 if b == 0 else a / b"})],
+        stack,
+        counters,
+    )
+    stack.push_turn('```tool\n{"tool": "apply_edit", "args": {"path": "pkg/calc.py"}}\n```', obs2)
+    stack.current_turn = 3
+    agent._refresh_v4_frame(stack, counters)
+    m3 = stack.render_messages()
+
+    # Prefix messages m3[0], m3[1], m3[2], AND m3[3]'s observation prefix must match m2 byte-for-byte!
+    assert m3[0] == m2[0]
+    assert m3[1] == m2[1]
+    assert m3[2] == m2[2]
+    m2_obs1_clean = m2[3]["content"].split("\n\n=== LIVE EXECUTION HUD")[0]
+    assert m3[3]["content"] == m2_obs1_clean
+    assert "MODIFIED FILES SO FAR: pkg/calc.py" in m3[-1]["content"]
+    assert "Turn 3/12" in m3[-1]["content"]

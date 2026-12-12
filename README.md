@@ -1,4 +1,4 @@
-# KhalilSWE v4.5.2 — Zero-Dependency Autonomous SWE Engine & Local Repo MCP Server
+# KhalilSWE v4.5.3 — Zero-Dependency Autonomous SWE Engine & Local Repo MCP Server
 
 **KhalilSWE** is a pure-Python (`dependencies = []`, Python `>=3.10`), model-agnostic software engineering engine and **local-repo MCP server** grounded in 20+ machine-verified formal verification principles from `KhalilAlgoWorks v2.0`.
 
@@ -15,13 +15,13 @@ Use it two ways:
 ## 1-Command Install (Zero External Dependencies)
 
 ```bash
-pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.5.2"
+pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.5.3"
 ```
 
 Or run straight via `uvx` (zero persistent install):
 
 ```bash
-uvx --from "git+https://github.com/ihyatafsir/khalil-swe.git@v4.5.2" khalil-swe-mcp --repo .
+uvx --from "git+https://github.com/ihyatafsir/khalil-swe.git@v4.5.3" khalil-swe-mcp --repo .
 ```
 
 ---
@@ -95,8 +95,14 @@ python3 -m khalil_swe.rushd_auditor --compare baseline.json candidate.json
 ## Verified Benchmark Highlights
 
 - **Qwen4-35B-A3B-FP8 + KhalilSWE v4.5.0 (`adaptive_k2`):** **`66 / 100`** (`66.0%`, `60/100` pass@1, `100/100` non-empty patches; exact paired McNemar `p = 0.03125` vs `K=1`, `p < 1e-15` vs `10/100` ReAct) on `SWE-bench Verified 100` (zero Docker leakage).
-- **What's New in `v4.5.1`–`v4.5.2` (`36/36` standalone + `40/40` full suite tests passing):**
-  - Native Qwen4 `<function=...><parameter=...>...</parameter></function>` XML & lenient JSON parser (cut live Qwen4 `PARSE_ERROR` rate to **`0.384%`** across `2,342` turns on `72` disjoint SWE repos — `51/72` Pass 1, `55/72` Pass@2).
+- **What's New in `v4.5.3` (`37/37` standalone package tests passing):**
+  - **Immutable KV-Cache Root Prefix (`mubarrad_context.py`, `kv_cache_safe=True` default):** Freezes `messages[0..1]` (`PROTECTED ROOT FRAME` + Turn-0 preloaded witnessed spans) byte-for-byte across Turns `1..T` and renders live `[QR-05 PHASE]`, `ZH-01`, `SH-03`, `MUḤĀSABA`, and post-Turn-0 witnessed spans in `messages[-1]` right above generation — lifting `llama-server` / `vLLM APC` prefix reuse from `f_keep = 0.32` to `>= 0.90`.
+  - **Verified `24 GB` Consumer-GPU GGUF Head-to-Head (`SWE-34`, `llama-server`, `0` parse errors across ~1,400+ combined live turns):**
+    - `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS`, `16.7 GiB` VRAM, `$0.22/hr` RTX 3090): **`20/34` `K=1` (`58.8%`)**, **`21/34` `AK2` (`61.8%`)**, **`0` parse errors**.
+    - `enver/rootformer-omni-v25-arabic-code-27b-GGUF` (`Q4_K_M`, `18.6 GiB` VRAM, `$0.34/hr` RTX 4090): **`19/34` `K=1` (`55.9%`)**, **`19/34` `AK2` (`55.9%`)**, **`0` parse errors** (retaining `95%` of BF16 `Pass@1` while beating `Qwen4-GSQ-RCO` by `+5.47 chrF++` on Classical Arabic and reaching **`23/24` / `95.8%`** on *Ṣarfī-24* with `RootformerAnalyzer`'s `<5 ms` Layer-0 proxy).
+    - **Blind Symmetric `GH-06` Dual-Model Arbitration (`Omni v25.3 Q4_K_M` + `Qwen4-GSQ-RCO-IQ3_XXS`):** **`22/34` (`64.7%`)** (`23/34` union — matching `56 GiB` `Qwen4-FP8` on `24 GB` consumer GPUs).
+- **Previously in `v4.5.1`–`v4.5.2`:**
+  - Native Qwen4 `<function=...><parameter=...>...</parameter></function>` XML & lenient JSON parser (cut live Qwen4 `PARSE_ERROR` rate from `104` to `0.384%` on `Harvest-72` and `0.000%` on `SWE-34` GGUF).
   - Stale verification flag reset on every new `apply_edit`, `>=2`-streak standalone reproducer loop breaker, pre-finish veto when latest `run_tests` failed, and upgraded `GH-06` clean-finish / failing-test tier arbitration (recovered `4/4` contrast wins on offline `Harvest-72` replay).
 - **Rootformer Omni v25.3 (27B) + KhalilSWE v4.4.0 (`adaptive_k2`):** **`63 / 100`** on `SWE-bench Verified 100` (single 27B open-weight model, zero Docker leakage).
 - **Same `Qwen3.8-27B` Weights Head-to-Head (`SWE-bench Verified 34`):** Standard `ReAct` baseline `3/34` (`8.82%`) vs. `KhalilSWE` `17/34` (`50.0%`, exact paired McNemar `p = 0.00012`, `94.1%` PR precision via `AZ-01`/`ZH-01` abstention).

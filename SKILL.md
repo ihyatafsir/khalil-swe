@@ -1,16 +1,16 @@
 ---
 name: khalil-swe-local
-description: Zero-dependency 12-tool local-repo MCP server & autonomous SWE engine (AST localization, witness-gated edits with auto-rollback, QR-03 gated local test execution, IR-03 causal diff, SH-03 ripple checks, and Qwen4 native XML tool-call recovery).
-version: 4.5.2
+description: Zero-dependency 12-tool local-repo MCP server & autonomous SWE engine (AST localization, KV-cache-safe multi-turn context, witness-gated edits with auto-rollback, QR-03 gated local test execution, IR-03 causal diff, SH-03 ripple checks, and Qwen4 native XML tool-call recovery).
+version: 4.5.3
 homepage: https://wyresup.com/khalil-swe
 repository: https://github.com/ihyatafsir/khalil-swe
 ---
 
-# KhalilSWE v4.5.2 Skill
+# KhalilSWE v4.5.3 Skill
 
 Install (zero external dependencies, Python >= 3.10):
 ```bash
-pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.5.2"
+pip install "git+https://github.com/ihyatafsir/khalil-swe.git@v4.5.3"
 ```
 
 Start local MCP stdio server for any git repository:

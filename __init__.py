@@ -1,5 +1,5 @@
 """
-KhalilSWE v4.5.2 — Real-Repo Autonomous Software Engineering Engine & Local MCP Server powered by KhalilAlgoWorks v2.0.
+KhalilSWE v4.5.3 — Real-Repo Autonomous Software Engineering Engine & Local MCP Server powered by KhalilAlgoWorks v2.0.
 
 Implements 20+ verified classical Arabic algorithmic principles from `enver/KhalilAlgoWorks` (24 books, 120 principles):
   Core v3.6 Engine:
@@ -24,4 +24,4 @@ Implements 20+ verified classical Arabic algorithmic principles from `enver/Khal
       Faṣl/Waṣl Module Coupling, and Local Repo Convention Mining
 """
 
-__version__ = "4.5.2"
+__version__ = "4.5.3"

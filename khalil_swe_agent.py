@@ -1295,7 +1295,7 @@ class KhalilSWEAgent:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="KhalilSWE v4.5.1 — Model-Agnostic Autonomous SWE Agent & Local Repo MCP Server")
+    ap = argparse.ArgumentParser(description="KhalilSWE v4.5.3 — Model-Agnostic Autonomous SWE Agent & Local Repo MCP Server")
     ap.add_argument("--repo", default=".", help="Path to local git repository (default: current directory)")
     ap.add_argument("--issue", default="", help="Issue description text or path to .txt/.md file (required unless --mcp-stdio)")
     ap.add_argument("--mcp-stdio", action="store_true", help="Run zero-dependency local repo MCP stdio server (10 tools for Claude Code / Cursor / Codex)")

@@ -106,12 +106,18 @@ class ProtectedFrameStack:
     conventions_and_2hop: str = ""
     ripple_impact_hint: str = ""
     causal_audit_hint: str = ""
+    kv_cache_safe: bool = True
+    _turn0_root_locked: bool = field(default=False, repr=False)
+    _turn0_pinned_snapshot: "OrderedDict[str, str]" = field(default_factory=OrderedDict, repr=False)
 
     def record_witnessed_snippet(self, span_key: str, formatted_snippet: str, max_chars: int = 2600) -> None:
         """Pins a `read_file`/`read_symbol` code block into the AK-05 frame (LRU-evicting oldest beyond max)."""
+        clipped = formatted_snippet[:max_chars]
+        if not self._turn0_root_locked and len(self.history) == 0 and span_key not in self._turn0_pinned_snapshot:
+            self._turn0_pinned_snapshot[span_key] = clipped
         if span_key in self.witnessed_snippets:
             self.witnessed_snippets.move_to_end(span_key)
-        self.witnessed_snippets[span_key] = formatted_snippet[:max_chars]
+        self.witnessed_snippets[span_key] = clipped
         while len(self.witnessed_snippets) > self.max_pinned_snippets:
             self.witnessed_snippets.popitem(last=False)
 
@@ -137,18 +143,24 @@ class ProtectedFrameStack:
     def push_turn(self, assistant_msg: str, tool_result: str) -> None:
         self.history.append({"assistant": assistant_msg, "tool": tool_result})
 
-    def _render_pinned_snippets(self) -> str:
-        if not self.witnessed_snippets:
+    def _render_pinned_subset(self, items: List[str], header: str) -> str:
+        if not items:
             return ""
         chunks: List[str] = []
         used = 0
-        for _k, v in reversed(list(self.witnessed_snippets.items())):
+        for v in reversed(items):
             if used + len(v) > self.max_pinned_chars and chunks:
                 break
             chunks.append(v)
             used += len(v)
         chunks.reverse()
-        return "\n=== PINNED WITNESSED CODE SPANS [AZ-01] ===\n" + "\n\n".join(chunks)
+        return f"\n{header}\n" + "\n\n".join(chunks)
+
+    def _render_pinned_snippets(self) -> str:
+        return self._render_pinned_subset(
+            list(self.witnessed_snippets.values()),
+            "=== PINNED WITNESSED CODE SPANS [AZ-01] ===",
+        )
 
     def _render_pacing_banner(self) -> str:
         rem = max(0, int(self.max_turns) - int(self.current_turn) + 1)
@@ -198,37 +210,106 @@ class ProtectedFrameStack:
 
     def render_messages(self) -> List[Dict[str, str]]:
         """
-        Builds chat messages with JR-03 (*al-Taqdīm wa-l-Taʾkhīr*) salience front-loading:
-          1. High-salience TOP: Issue + AK-02 hard invariants + QR-05/SH-02/RZ-04 phase & topological plan
-          2. Middle context: JW-02 localization leads + SY-05/JR-02 conventions + companion tests & runner hint
-          3. High-salience BOTTOM (adjacent to generation): ZH-01 live state + SH-03 ripple + IR-03 causal audit + Muḥāsaba pacing + pinned verbatim code
-          4. MB-01 compressed history of older turns + verbatim recent turns
+        Builds chat messages with JR-03 (*al-Taqdīm wa-l-Taʾkhīr*) dual-anchor salience AND
+        strict KV-cache prefix immutability (`f_keep >= 0.90` on `llama-server` / `vLLM APC`):
+          1. Immutable Root Prefix (`messages[0..1]`): System prompt + Issue + AK-02 invariants +
+             JW-02 localization leads + SY-05/JR-02 conventions + companion test commands + Turn-0
+             preloaded witnessed code spans. Frozen byte-for-byte across Turns 1..T!
+          2. Append-Only Prior Turns (`messages[2..-1]`): MB-01 compressed archive (when `split > 0`)
+             followed by verbatim recent `assistant` / `tool` messages.
+          3. Live Execution HUD (appended to `messages[-1]["content"]`, immediately adjacent to generation):
+             Active QR-05 governor phase + ZH-01/IR-02 counterfactual state + modified files + SH-03 ripple +
+             IR-03 causal audit + Muḥāsaba turn pacing + newly read post-Turn-0 witnessed code spans.
         """
         conv_blk = f"\n{self.conventions_and_2hop.strip()}\n" if self.conventions_and_2hop.strip() else ""
-        gov_blk = f"\n{self.governor_directive.strip()}\n" if self.governor_directive.strip() else ""
+        gov_blk = f"{self.governor_directive.strip()}\n" if self.governor_directive.strip() else ""
         tests_blk = f"\n{self.related_tests_hint.strip()}\n" if self.related_tests_hint.strip() else ""
         runner_blk = f"\n{self.repo_runner_hint.strip()}\n" if self.repo_runner_hint.strip() else ""
-        ripple_blk = f"\n{self.ripple_impact_hint.strip()}\n" if self.ripple_impact_hint.strip() else ""
-        causal_blk = f"\n{self.causal_audit_hint.strip()}\n" if self.causal_audit_hint.strip() else ""
+        ripple_blk = f"{self.ripple_impact_hint.strip()}\n" if self.ripple_impact_hint.strip() else ""
+        causal_blk = f"{self.causal_audit_hint.strip()}\n" if self.causal_audit_hint.strip() else ""
         pacing_blk = self._render_pacing_banner()
-        pinned_blk = self._render_pinned_snippets()
+
+        if not self._turn0_root_locked:
+            for k, v in self.witnessed_snippets.items():
+                if k not in self._turn0_pinned_snapshot:
+                    self._turn0_pinned_snapshot[k] = v
+            self._turn0_root_locked = True
+
+        if not self.kv_cache_safe:
+            pinned_blk = self._render_pinned_snippets()
+            legacy_head = (
+                f"=== PROTECTED ROOT FRAME [AK-05] (JR-03 SALIENCE ORDER) ===\n"
+                f"ISSUE:\n{self.issue_statement.strip()}\n\n"
+                f"{self.compiled_brief.strip()}\n"
+                f"\n{gov_blk}\n"
+                f"{self.localization_leads.strip()}\n"
+                f"{conv_blk}"
+                f"{tests_blk}"
+                f"{runner_blk}\n"
+                f"CURRENT COUNTERFACTUAL STATE [ZH-01 / IR-02]: {self.repro_status}\n"
+                f"MODIFIED FILES SO FAR: {', '.join(self.active_patch_files) if self.active_patch_files else '(none)'}\n"
+                f"{ripple_blk}{causal_blk}{pacing_blk}{pinned_blk}\n"
+                f"=== END PROTECTED ROOT FRAME ==="
+            )
+            msgs_leg: List[Dict[str, str]] = [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": legacy_head},
+            ]
+            n_l = len(self.history)
+            sp_l = max(0, n_l - self.max_verbatim_recent_turns)
+            if sp_l > 0:
+                arch_l = ["=== COMPRESSED PRIOR TURNS [MB-01 Aman al-Labs] ==="]
+                for i in range(sp_l):
+                    t = self.history[i]
+                    raw_a = (t["assistant"] or "").rsplit("</think>", 1)[-1]
+                    arch_l.append(f"Turn {i+1}: {raw_a.strip().replace(chr(10), ' ')[:200]}\nResult: {compress_log_aman_al_labs(t['tool'], max_chars=460)}")
+                msgs_leg.append({"role": "user", "content": "\n\n".join(arch_l)})
+            for i in range(sp_l, n_l):
+                t = self.history[i]
+                msgs_leg.append({"role": "assistant", "content": t["assistant"]})
+                msgs_leg.append({"role": "user", "content": compress_log_aman_al_labs(t["tool"], max_chars=2800)})
+            return msgs_leg
+
+        turn0_items = [
+            v for k, v in self._turn0_pinned_snapshot.items() if k in self.witnessed_snippets
+        ]
+        delta_items = [
+            v
+            for k, v in self.witnessed_snippets.items()
+            if k not in self._turn0_pinned_snapshot or self._turn0_pinned_snapshot[k] != v
+        ]
+        turn0_pinned_blk = self._render_pinned_subset(
+            turn0_items,
+            "=== PINNED WITNESSED CODE SPANS [AZ-01] ===",
+        )
+        delta_pinned_blk = self._render_pinned_subset(
+            delta_items,
+            "=== NEWLY WITNESSED CODE SPANS [AZ-01] ===",
+        )
+
         head_user = (
             f"=== PROTECTED ROOT FRAME [AK-05] (JR-03 SALIENCE ORDER) ===\n"
             f"ISSUE:\n{self.issue_statement.strip()}\n\n"
-            f"{self.compiled_brief.strip()}\n"
-            f"{gov_blk}\n"
+            f"{self.compiled_brief.strip()}\n\n"
             f"{self.localization_leads.strip()}\n"
             f"{conv_blk}"
             f"{tests_blk}"
-            f"{runner_blk}\n"
+            f"{runner_blk}"
+            f"{turn0_pinned_blk}\n"
+            f"=== END PROTECTED ROOT FRAME ==="
+        )
+        live_hud = (
+            f"=== LIVE EXECUTION HUD [JR-03 RECENCY + KV-CACHE SAFE] ===\n"
+            f"{gov_blk}"
             f"CURRENT COUNTERFACTUAL STATE [ZH-01 / IR-02]: {self.repro_status}\n"
             f"MODIFIED FILES SO FAR: {', '.join(self.active_patch_files) if self.active_patch_files else '(none)'}\n"
             f"{ripple_blk}"
             f"{causal_blk}"
             f"{pacing_blk}"
-            f"{pinned_blk}\n"
-            f"=== END PROTECTED ROOT FRAME ==="
+            f"{delta_pinned_blk}\n"
+            f"=== END LIVE EXECUTION HUD ==="
         )
+
         msgs: List[Dict[str, str]] = [
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": head_user},
@@ -253,4 +334,5 @@ class ProtectedFrameStack:
             msgs.append({"role": "assistant", "content": t["assistant"]})
             msgs.append({"role": "user", "content": compress_log_aman_al_labs(t["tool"], max_chars=2800)})
 
+        msgs[-1]["content"] = msgs[-1]["content"] + "\n\n" + live_hud
         return msgs

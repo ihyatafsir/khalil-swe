@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""End-to-end tests for KhalilSWE v4.5.2 zero-dependency local MCP stdio server."""
+"""End-to-end tests for KhalilSWE v4.5.3 zero-dependency local MCP stdio server."""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def test_mcp_jsonrpc_strict_envelope_and_discovery(tmp_path: Path) -> None:
     n_tools = len(tlist["result"]["tools"])
     assert n_tools == len(TOOLS) == 12
     assert f"({n_tools} tools" in init["result"]["instructions"]
-    assert init["result"]["serverInfo"]["version"] == KHALIL_VER == "4.5.2"
+    assert init["result"]["serverInfo"]["version"] == KHALIL_VER == "4.5.3"
 
     # prompts & resources
     plist = srv.handle_request({"jsonrpc": "2.0", "id": 7, "method": "prompts/list", "params": {}})
@@ -300,7 +300,7 @@ def test_mcp_stdio_subprocess_roundtrip(tmp_path: Path) -> None:
     resps = [json.loads(ln) for ln in lines]
     assert resps[0]["error"]["code"] == -32700
     assert resps[1]["result"]["serverInfo"]["name"] == "khalil-swe-local"
-    assert resps[1]["result"]["serverInfo"]["version"] == KHALIL_VER == "4.5.2"
+    assert resps[1]["result"]["serverInfo"]["version"] == KHALIL_VER == "4.5.3"
     assert len(resps[2]["result"]["tools"]) == 12
     assert resps[3]["result"]["structuredContent"]["mode"] == "outline"
 
